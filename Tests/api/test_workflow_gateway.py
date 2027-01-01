@@ -840,7 +840,7 @@ def test_strip_trailing_idless_ollama_echo_kept_as_corrective_feedback():
 
 # --- Tests for collapse_duplicate_tool_calls ---
 
-def _dup_exchange(command="git show cf76264 -- opencode_plans/project_root.txt", call_id="call_x",
+def _dup_exchange(command="git show HEAD -- README.md", call_id="call_x",
                   result="(no output)", content=""):
     return [
         {"role": "assistant", "content": content,
@@ -851,7 +851,7 @@ def _dup_exchange(command="git show cf76264 -- opencode_plans/project_root.txt",
 
 
 def test_collapse_run_of_three_identical_exchanges():
-    """Three identical call/result pairs collapse to one pair with a corrective note."""
+    """Three identical call/result pairs collapse to one pair with a factual count."""
     messages = [{"role": "user", "content": "review the commit"}]
     for n in range(3):
         messages += _dup_exchange(call_id=f"call_{n}")
@@ -862,10 +862,36 @@ def test_collapse_run_of_three_identical_exchanges():
     assert len(result) == 4
     assert result[0] == {"role": "user", "content": "review the commit"}
     assert result[1] == messages[1]
-    assert "(no output)" in result[2]["content"]
-    assert "3 consecutive times" in result[2]["content"]
-    assert "Repeating it again will not change the outcome" in result[2]["content"]
+    assert result[2]["content"] == (
+        "(no output)\n\n[Wilmer note: this tool call occurred 3 consecutive times with matching results.]"
+    )
     assert result[3] == {"role": "user", "content": "continue"}
+
+
+def test_repeated_tool_history_resumes_existing_memory_without_rewriting_client_text():
+    """Escaping and copying a gateway result must preserve the old memory boundary."""
+    from copy import deepcopy
+    from Middleware.utilities.hashing_utils import find_last_matching_hash_message, hash_single_message
+    from Middleware.utilities.text_utils import replace_brackets_in_list, rough_estimate_token_length
+    from Middleware.workflows.handlers.impl.context_compactor_handler import ContextCompactorHandler
+
+    pairs = _dup_exchange(result='{"status":"pending"}') * 3
+    messages = deepcopy(replace_brackets_in_list(collapse_duplicate_tool_calls(pairs)))
+    messages.append({"role": "user", "content": "Continue"})
+    prior = (
+        '__WILMER_L_CURLY__"status":"pending"__WILMER_R_CURLY__\n\n'
+        '[Wilmer note: this exact tool call was made 3 consecutive times and every result was identical. '
+        'Repeating it again will not change the outcome; take a different action.]'
+    )
+    bookmark = hash_single_message({"role": "tool", "content": prior})
+    assert find_last_matching_hash_message(messages, [("summary", bookmark)], turns_to_skip_looking_back=0) == 1
+    compactor = ContextCompactorHandler(None, None)
+    boundaries = compactor._calculate_boundaries(messages[:2], rough_estimate_token_length(prior) - 1, 1000)
+    assert boundaries["recent_start_idx"] == 2
+    assert compactor._find_message_index_by_hash(messages, bookmark) == 1
+    assert hash_single_message(dict(messages[1])) != bookmark
+    messages[1]["content"] = "updated"
+    assert hash_single_message(messages[1]) == hash_single_message({"content": "updated"})
 
 
 def test_collapse_long_run_reports_count():
@@ -1034,7 +1060,7 @@ def test_collapse_dict_arguments_unserializable_not_collapsed():
 
 def test_collapse_none_result_content_collapses_with_note():
     """Tool results whose content is None normalize to an empty signature and
-    still collapse; the corrective note is appended onto an empty string."""
+    still collapse; the count is appended onto an empty string."""
     messages = []
     for n in range(3):
         messages += [

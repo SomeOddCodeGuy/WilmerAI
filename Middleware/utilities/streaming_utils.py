@@ -1,10 +1,12 @@
-# /Middleware/utilities/streaming_utils.py
+# Middleware/utilities/streaming_utils.py
+"""Stream static text and handle reasoning tags across response boundaries."""
 
 import logging
 import re
 import time
 from typing import Any, Dict, Generator
 
+from Middleware.models.generated_text import CappedText
 from Middleware.utilities.sensitive_logging_utils import sensitive_log
 
 from Middleware.utilities.sensitive_logging_utils import get_sensitive_logger
@@ -13,10 +15,13 @@ logger = get_sensitive_logger(__name__)
 
 
 def stream_static_content(content: str) -> Generator[Dict[str, Any], None, None]:
-    """
-    A generator that yields a static string token by token (words and whitespace)
-    to simulate a stream. This preserves all original formatting like newlines.
-    This mimics the raw output format of an LLM API handler.
+    """Stream static text with its original whitespace and completion status.
+
+    Args:
+        content (str): Rendered text, possibly carrying a provider output limit.
+
+    Yields:
+        Dict[str, Any]: Text tokens followed by the terminal finish reason.
     """
     # The capture group makes re.split keep the whitespace delimiters, so
     # newlines, tabs, and multiple spaces survive the round trip.
@@ -45,7 +50,7 @@ def stream_static_content(content: str) -> Generator[Dict[str, Any], None, None]
                 elapsed_delay += delay
             yield {'token': token, 'finish_reason': None}
 
-    yield {'token': '', 'finish_reason': 'stop'}
+    yield {'token': '', 'finish_reason': 'length' if isinstance(content, CappedText) else 'stop'}
 
 
 class StreamingThinkRemover:
@@ -265,7 +270,7 @@ def remove_thinking_from_text(text: str, endpoint_config: Dict) -> str:
 
 
 def strip_leading_response_prefixes(content: str, workflow_node_config: Dict, endpoint_config: Dict,
-                                    remove_assistant: bool) -> str:
+                                    remove_assistant: bool, *, partial: bool = False) -> str:
     """
     Strips the configured leading prefixes from the start of an LLM response.
 
@@ -281,45 +286,52 @@ def strip_leading_response_prefixes(content: str, workflow_node_config: Dict, en
         endpoint_config (Dict): The configuration for the LLM endpoint.
         remove_assistant (bool): Whether to strip a leading "Assistant:" prefix;
             callers pass the add-user-assistant AND add-missing-assistant flags.
+        partial (bool): For an unfinished stream, withhold a possible split prefix.
 
     Returns:
-        str: The content with all matching leading prefixes removed.
+        str: Text after matched prefixes, or empty while a match is undecided.
     """
-    content = content.lstrip()
-
+    groups = []
     if workflow_node_config.get("removeCustomTextFromResponseStart", False):
         custom_texts = workflow_node_config.get("responseStartTextToRemove", [])
-        if isinstance(custom_texts, str):
-            custom_texts = [custom_texts]
-
-        for custom_text in custom_texts:
-            if custom_text and content.startswith(custom_text):
-                content = content[len(custom_text):].lstrip()
-                break
+        groups.append([custom_texts] if isinstance(custom_texts, str) else custom_texts)
 
     if endpoint_config.get("removeCustomTextFromResponseStartEndpointWide", False):
         custom_texts_endpoint = endpoint_config.get("responseStartTextToRemoveEndpointWide", [])
         if isinstance(custom_texts_endpoint, str):
             custom_texts_endpoint = [custom_texts_endpoint]
 
-        for custom_text_raw in custom_texts_endpoint:
-            custom_text = custom_text_raw.strip()
-
-            if custom_text and content.startswith(custom_text):
-                content = content[len(custom_text):].lstrip()
-                break
+        groups.append([text.strip() for text in custom_texts_endpoint])
 
     if workflow_node_config.get("addDiscussionIdTimestampsForLLM", False):
-        timestamp_text = "[Sent less than a minute ago]"
-        if content.startswith(timestamp_text + " "):
-            content = content[len(timestamp_text) + 1:].lstrip()
-        elif content.startswith(timestamp_text):
-            content = content[len(timestamp_text):].lstrip()
+        groups.append(["[Sent less than a minute ago]"])
+    if remove_assistant:
+        groups.append(["Assistant:"])
 
-    if remove_assistant and content.startswith("Assistant:"):
-        content = content[len("Assistant:"):].lstrip()
-
+    content = content.lstrip()
+    for group in groups:
+        for prefix in group:
+            if partial and prefix and prefix.startswith(content):
+                return ""
+            if prefix and content.startswith(prefix):
+                content = content[len(prefix):].lstrip()
+                break
     return content
+
+
+def visible_response_start(text: str, settings: Dict, *, partial: bool = False) -> str:
+    """Check for usable text before committing to a provider response.
+
+    Args:
+        text (str): Reply or accumulated stream output after thinking removal.
+        settings (Dict): Effective endpoint and node cleanup settings.
+        partial (bool): Whether more stream text may complete a split prefix.
+
+    Returns:
+        str: Leading text after the responder's prefix rules.
+    """
+    return strip_leading_response_prefixes(text, settings, settings, settings.get("remove_assistant", False),
+                                           partial=partial)
 
 
 def post_process_llm_output(text: str, endpoint_config: Dict, workflow_node_config: Dict) -> str:

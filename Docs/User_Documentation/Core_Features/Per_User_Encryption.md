@@ -88,13 +88,14 @@ Without API key:
   {discussionDirectory}/{discussion_id}/memories.json
 
 With API key:
-  {discussionDirectory}/{a1b2c3d4e5f6g7h8}/{discussion_id}/memories.json
+  {discussionDirectory}/{a1b2c3d4e5f60718}/{discussion_id}/memories.json
 ```
 
-The hash (`a1b2c3d4e5f6g7h8` in the example above) is a 16-character hex string derived from the API key. The raw API
-key never appears in file paths or on disk.
+The hash (`a1b2c3d4e5f60718` in the example above) is a 16-character hex string derived from the API key. The built-in
+directory name uses this hash in place of the raw key.
 
-For workflow file nodes, use the canonical variable rather than reconstructing this layout:
+For workflow file nodes, use the canonical variable. **Experimental file write.** The example overwrites
+`workflow_state.md` in plaintext even when encryption is enabled. Back up the file first.
 
 ```json
 {
@@ -104,8 +105,9 @@ For workflow file nodes, use the canonical variable rather than reconstructing t
 }
 ```
 
-`{Discussion_Directory}` fails closed when the request has no discussion ID. The raw API key and key hash are not
-exposed to workflows.
+`{Discussion_Directory}` raises an error without a discussion ID. With an API key, the path includes the
+16-character hash. Neither the raw key nor the hash has a separate workflow variable. Keep the path out
+of prompts and responses if the directory name should stay private.
 
 **File encryption** applies only when `encryptUsingApiKey` is `true` in the user config. When enabled, all discussion
 JSON files are encrypted using the API key before being written to disk. The encryption uses industry-standard Fernet
@@ -129,12 +131,12 @@ Custom text files and SQLite databases do not inherit this encryption.
 
 ### Log Redaction
 
-When encryption is enabled, WilmerAI automatically redacts sensitive content from built-in request logging (both terminal
+When encryption is enabled and a key is supplied, WilmerAI redacts sensitive content from built-in request logging (both terminal
 and log files). Prompts, LLM responses, payload data, and other user-generated text are replaced with a short
 `[Redacted]` marker. Operational logs (request IDs, timing data, node execution summaries) remain visible for
 debugging purposes.
 
-Built-in provider parsers, native MCP calls, memory chunking and summary writes, image fallback, shipped MCP helpers and retrieval tools use the same request redaction policy. Redacted diagnostics omit exception and stack details. CurlCommand never logs its command arguments. Operator-provided PythonModule scripts must use WilmerAI's sensitive logging helpers to apply this policy to their own logs. Independent third-party logging and startup messages are outside this request logging boundary.
+Built-in provider parsers, native MCP calls, memory chunking and summary writes, image fallback and retrieval tools use the same request redaction policy. Redacted diagnostics omit exception and stack details. CurlCommand never logs its command arguments. Operator-provided PythonModule scripts must use WilmerAI's sensitive logging helpers to apply this policy to their own logs. Independent third-party logging and startup messages are outside this request logging boundary.
 
 OpenAI chat/completions and Ollama chat/generate requests redact diagnostics while user selection is pending.
 After selection, payload logging follows that user's privacy setting. Private payloads are not serialized for logging,
@@ -142,8 +144,7 @@ and early errors or rejected user selections remain redacted. Subsequent ordinar
 
 Log redaction can also be enabled independently of encryption by setting `"redactLogOutput": true` in your user
 configuration file. This is useful if you want to suppress sensitive content from logs without enabling file
-encryption. When this setting is active, all requests have their log output redacted, regardless of whether an
-API key is present. See the [Log Redaction Without Encryption](#log-redaction-without-encryption) section below.
+encryption. It applies even without an API key. See [Log Redaction Without Encryption](#log-redaction-without-encryption).
 
 Cancellation cleanup keeps the original generation request's redaction setting, including when a separate cancellation
 request triggers it. Cleanup errors and the cancellation service's own error logs follow that setting. An already
@@ -216,7 +217,7 @@ remain isolated from unkeyed data.
 ### Open WebUI
 
 In Open WebUI, you can configure the API key in the connection settings. When adding a WilmerAI connection (as an
-OpenAI-compatible endpoint), set the API key field to any value. Open WebUI will automatically include it as a
+OpenAI-compatible endpoint), use a unique, high-entropy key. Open WebUI will automatically include it as a
 `Bearer` token in every request.
 
 ### SillyTavern
@@ -276,9 +277,6 @@ or when the terminal is visible to others).
 - **Key format**: The API key can be any non-empty string. There are no format requirements. However, using a
   sufficiently long and random string is recommended for security (e.g., 32+ characters).
 
-- **Performance**: The encryption overhead is negligible for the JSON files used by WilmerAI's discussion system.
-  The `cryptography` library is lazily loaded, so there is zero overhead when no API key is present.
-
 - **Multiple clients, same instance**: Each independent client or trust domain should use a different API key. Built-in
   data and workflow files based on `{Discussion_Directory}` then occupy separate directories even when the clients use
   the same `discussionId`. This does not authenticate the caller; anyone who knows a key can select that storage scope.
@@ -297,12 +295,11 @@ or when the terminal is visible to others).
 > If unrelated files matching those names or extensions had been stored there, they could also have been encrypted.
 > Directory links could redirect the target, and renaming the hash directory changed paths for files inside it.
 >
-> Older copies of these scripts should no longer be used. A more guided replacement with clearer safeguards is
-> planned for a future release to reduce the possibility of user error.
+> Older copies of these scripts should no longer be used.
 
 Keep the original API key and exact workflow-selection name while using existing encrypted discussions. Changing
 either can make those files inaccessible. Setting `encryptUsingApiKey` to `false` does not decrypt existing files;
 removing the Bearer key selects a different storage namespace and does not move the data.
 
-Preserve a complete independent backup before changing encryption settings. Normal reads can still decrypt existing
-files with their original key and workflow selection. An encrypted backup also requires its original key.
+Preserve a complete independent backup before changing encryption settings. To read encrypted files,
+enable encryption with the original key and workflow selection. An encrypted backup also requires its original key.

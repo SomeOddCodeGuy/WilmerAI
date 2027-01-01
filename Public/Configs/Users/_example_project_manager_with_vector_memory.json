@@ -1,0 +1,16 @@
+{
+  "port": 5071,
+  "clampPromptToContextWindow": true,
+  "stream": true,
+  "customWorkflowOverride": true,
+  "customWorkflow": "_DefaultWorkflow",
+  "discussionIdMemoryFileWorkflowSettings": "_DiscussionId-MemoryFile-Workflow-Settings",
+  "discussionDirectory": "",
+  "sqlLiteDirectory": "",
+  "chatPromptTemplateName": "_chatonly",
+  "verboseLogging": false,
+  "chatCompleteAddUserAssistant": false,
+  "chatCompletionAddMissingAssistantGenerator": false,
+  "endpointConfigsSubDirectory": "_example_users",
+  "presetConfigsSubDirectoryOverride": "_example_users"
+}

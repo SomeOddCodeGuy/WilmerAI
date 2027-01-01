@@ -225,7 +225,8 @@ class TestProcessStreamData:
         result = openai_handler._process_stream_data(data_str)
         assert result is None
         mock_logger_warning.assert_called_once()
-        assert f"Could not parse OpenAI stream data string: {data_str}" in mock_logger_warning.call_args[0][0]
+        assert "Could not parse OpenAI stream data string" in mock_logger_warning.call_args[0][0]
+        assert str(data_str) not in str(mock_logger_warning.call_args.args)
 
     def test_json_missing_choices_key(self, openai_handler):
         """
@@ -248,7 +249,8 @@ class TestProcessStreamData:
         result = openai_handler._process_stream_data(malformed_json_str)
         assert result is None
         mock_logger_warning.assert_called_once()
-        assert f"Could not parse OpenAI stream data string: {malformed_json_str}" in mock_logger_warning.call_args[0][0]
+        assert "Could not parse OpenAI stream data string" in mock_logger_warning.call_args[0][0]
+        assert str(malformed_json_str) not in str(mock_logger_warning.call_args.args)
 
     @pytest.mark.parametrize("non_dict_chunk", ["123", '["a"]', '{"choices": 5}', '{"choices": [5]}'])
     def test_non_dict_json_chunks_are_skipped_not_fatal(self, openai_handler, non_dict_chunk, mocker):
@@ -405,7 +407,7 @@ class TestBuildMessagesFromConversation:
             {"role": "user", "content": "Hello", "images": ["leftover_data"]},
             {"role": "user", "content": "World"},
         ]
-        result = build_text_only_fallback(messages, "unused fallback text")
+        result = build_text_only_fallback(messages)
 
         for msg in result:
             assert "images" not in msg
@@ -419,25 +421,19 @@ class TestBuildMessagesFromConversation:
         messages = [
             {"role": "user", "content": [
                 {"type": "text", "text": "Original text"},
-                {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}}
+                {"type": "image_url", "image_url": {"url": "data:image/png;base64,abc"}},
+                {"type": "text", "text": "More text"}
             ], "images": ["stray"]},
             {"role": "user", "content": "Follow-up"},
         ]
-        result = build_text_only_fallback(messages, "unused fallback text")
+        result = build_text_only_fallback(messages)
 
-        assert result[0]["content"] == "Original text"
+        assert result[0]["content"] == "Original text\nMore text"
         assert "images" not in result[0]
-        assert result[1]["content"] == (
-            "Follow-up\n\n[System note: There was an error processing the provided image(s). "
-            "I will respond based on the text alone.]"
-        )
+        assert result[1]["content"] == "Follow-up"
 
-    def test_image_processing_error_routes_to_fallback(self, openai_handler, mocker):
-        """
-        When _process_single_image_source raises, _build_messages_from_conversation
-        must route through the shared text-only fallback and return a text-only
-        conversation with the system note appended to the last user message.
-        """
+    def test_image_processing_error_routes_to_fallback(self, openai_handler, mocker, caplog):
+        """Keep original text while excluding image diagnostics from the prompt."""
         mocker.patch.object(openai_handler, '_process_single_image_source',
                             side_effect=RuntimeError("image processing exploded"))
 
@@ -449,10 +445,10 @@ class TestBuildMessagesFromConversation:
 
         assert all(isinstance(msg["content"], str) for msg in result)
         assert all("images" not in msg for msg in result)
-        assert result[-1]["content"] == (
-            "Look at this\n\n[System note: There was an error processing the provided image(s). "
-            "I will respond based on the text alone.]"
-        )
+        assert result[-1]["content"] == "Look at this"
+        assert "Could not process images" in caplog.text
+        assert "image processing exploded" not in caplog.text
+        assert "Traceback" not in caplog.text
 
     def test_assistant_empty_tool_calls_key_stripped(self, openai_handler):
         """

@@ -1,4 +1,4 @@
-### **Core LLM Interaction: The `Standard` or `Conversational` Node**
+### **Core LLM Interaction: The `Standard` Node**
 
 The **`Standard` Node** is the fundamental building block for all direct interactions with a Large Language Model (LLM)
 in a WilmerAI workflow. Its primary purpose is to assemble a prompt from various sources of context (conversation
@@ -55,7 +55,7 @@ A `Standard` node's execution follows a clear, logical sequence:
 | **`jinja2`**                                | Boolean | No       | `false`    | If `true`, enables Jinja2 templating for the `systemPrompt` and `prompt` fields, theoretically allowing for more complex logic like loops and conditionals.                                                                                                                 |
 | **`addDiscussionIdTimestampsForLLM`**       | Boolean | No       | `false`    | If `true`, automatically injects timestamps into the `messages` payload sent to the LLM. Requires a `discussionId` to be active.                                                                                                                                            |
 | **`useRelativeTimestamps`**                 | Boolean | No       | `false`    | If `addDiscussionIdTimestampsForLLM` is `true`, this setting will use relative timestamps (e.g., "5 minutes ago") instead of absolute ones.                                                                                                                                 |
-| **`useGroupChatTimestampLogic`**            | Boolean | No       | `false`    | If `true` and timestamping is enabled, activates a special mode to handle generation prompts (e.g., `Character:`). It attempts to reconstruct the full assistant message and commits its timestamp immediately after generation, instead of waiting for the next user turn. For a complete worked example of a model-per-character group chat, see the archived `group-chat-example` (covered in the Prompt Routing documentation). |
+| **`useGroupChatTimestampLogic`**            | Boolean | No       | `false`    | If `true` and timestamping is enabled, activates a special mode to handle generation prompts (e.g., `Character:`). It attempts to reconstruct the full assistant message and commits its timestamp immediately after generation, instead of waiting for the next user turn. |
 | **`addUserTurnTemplate`**                   | Boolean | No       | `false`    | Manually wraps the final prompt content in the user turn template defined by the endpoint's prompt format. Useful for forcing a specific structure.                                                                                                                         |
 | **`addOpenEndedAssistantTurnTemplate`**     | Boolean | No       | `false`    | Appends the start of an assistant turn template to the end of the final prompt, effectively "prompting" the model to begin its response.                                                                                                                                    |
 | **`forceGenerationPromptIfEndpointAllows`** | Boolean | No       | `false`    | Forces the addition of a generation prompt (like an assistant turn template) even if other settings would normally suppress it.                                                                                                                                             |
@@ -63,13 +63,18 @@ A `Standard` node's execution follows a clear, logical sequence:
 | **`acceptImages`**                          | Boolean | No       | `false`    | If `true`, images attached to conversation messages are preserved and sent to the LLM backend. The target endpoint must support vision/multimodal input (e.g., an OpenAI-compatible endpoint with a vision model, or a Claude endpoint). An endpoint with `backendSupportsImages: false` overrides this setting and receives a text-only request. When `false` (the default), images are stripped before dispatch. If set to `true` but no images are present in the conversation, the node behaves identically to a normal text-only request.  |
 | **`maxImagesToSend`**                       | Integer | No       | `0`        | Only relevant when `acceptImages` is `true`. Limits the number of images sent to the backend LLM, keeping the most recent ones. For example, if the conversation contains 5 images and `maxImagesToSend` is 2, only the 2 most recent images are included. A value of `0` means no limit (all images are sent). Supports variable substitution (e.g., `"{agent1Input}"`). |
 | **`allowTools`**                            | Boolean | No       | `false`    | If `true`, tool definitions from the frontend request are forwarded to the LLM when this node executes. The LLM may then respond with tool calls, which WilmerAI passes back to the frontend in the correct format. This should generally only be set to `true` on the responding node (the node whose output is returned to the user). Default is `false`, meaning tool definitions are not forwarded and the LLM receives a standard text-only request. See the [Tool Call Passthrough](../Workflow_Features.md#tool-call-passthrough) section for details. |
-| **`appendNativeToolExchange`**              | Boolean | No       | `false`    | For an authored-prompt node, removes the trailing assistant tool call and matching tool result from the flattened conversation variable and appends them as native messages after the authored prompt. Responders use this with `allowTools` for reliable multi-round loops. Internal planners may use it with `allowTools` disabled to inspect native tool history without receiving tool definitions. Inert on collection-mode nodes, completions backends, and endpoints with `backendSupportsToolTurns: false`. |
+| `toolHistoryMode` | String | No | `legacy` | Set to `variables` with a nonempty authored prompt to use XML history. Suppresses native tool appending. |
+| `serializeConversation` | Boolean | No | `false` | Required as `true` in variables mode. |
+| `maxMessagesInConversation` | Integer | No | Unset | Optional positive source-position limit for XML history. The latest user request has priority. |
+| `toolHistoryWindow` | Object | No | Last user turn | Use `{"mode":"last_n_user_messages","count":2}` for the latest two user turns. Set `"count": 0` inside this object to omit tool records. |
+| `maxEstimatedToolHistoryTokens` | Integer | No | `16000` | Estimated cap on linked tool records. Zero omits them. |
+| **`appendNativeToolExchange`**              | Boolean | No       | `false`    | In legacy mode, moves the trailing assistant tool call and its results out of the text transcript and appends them as native messages after the authored prompt. Works independently of `allowTools`. Ignored in variables mode, on collection-mode nodes, on text completions backends and on endpoints with `backendSupportsToolTurns: false`. |
 | **`mergeConsecutiveAssistantMessages`**     | Boolean | No       | `false`    | If `true`, consecutive assistant messages in the conversation are merged into a single assistant message before being sent to the LLM. This is useful when agentic frontends (e.g., coding assistants with tool calling) produce multiple assistant turns in a row without a user message between them, which many LLM APIs reject. Only applies when `prompt` is empty (i.e., the raw conversation is sent). The standard tool-call sequence (assistant with tool\_calls -> tool result -> assistant) is NOT affected because the `tool` role message separates them. If both this and `insertUserTurnBetweenAssistantMessages` are `true`, merging takes precedence. |
 | **`mergeConsecutiveAssistantMessagesDelimiter`** | String | No   | `"\n"`     | The delimiter used to join the content of merged assistant messages. Only relevant when `mergeConsecutiveAssistantMessages` is `true`. For example, `"\n---\n"` would insert a horizontal rule between the original messages. |
 | **`insertUserTurnBetweenAssistantMessages`** | Boolean | No      | `false`    | If `true`, a synthetic user message is injected between consecutive assistant messages before sending to the LLM. This is an alternative to merging that preserves the original message boundaries. Like merging, this only applies when `prompt` is empty and does not affect valid tool-call sequences (assistant -> tool -> assistant). |
 | **`insertedUserTurnText`**                  | String  | No       | `"Continue."` | The text content of the synthetic user message injected between consecutive assistant messages. Only relevant when `insertUserTurnBetweenAssistantMessages` is `true`. |
 | **`includeToolCallsInConversation`**        | Boolean | No       | `false`    | If `true`, assistant messages that contain `tool_calls` (but empty or null `content`) will have a text representation of the tool calls injected into their content within the `chat_user_prompt_*` and `templated_user_prompt_*` conversation variables. Each tool call is rendered as `[Tool Call: {name}] {summary}`, where the summary is the first string-valued argument truncated to 200 characters. Tool result messages (`role: "tool"`) additionally have their content prefixed with a `[Tool Result: {name}]` label, where the name (and argument summary) is recovered from the originating assistant call via its `tool_call_id` (falling back to the message's own `name` field, then `unknown_tool`). This allows downstream nodes to see what tools were invoked and which result belongs to which call. When `false` (the default), these assistant messages remain empty in the conversation variables, preserving backwards compatibility. |
-| **`lowercaseToolCallFunctionNames`**        | Boolean | No       | `false`    | If `true`, tool call function names in LLM responses are lowercased before being sent to the frontend. This fixes compatibility with local models (e.g., Gemma, Qwen) that produce capitalized function names like `Glob` or `Grep` instead of the expected lowercase `glob` or `grep`, which breaks agentic harnesses that require exact lowercase matches. Works for both streaming and non-streaming responses. Only enable this when using local models that produce incorrectly cased tool names; frontends like Claude Code expect the original casing. Requires `allowTools` to be `true` for tool calls to flow through. |
+| **`lowercaseToolCallFunctionNames`**        | Boolean | No       | `false`    | If `true`, tool names are lowercased unless the client pins a function with `tool_choice`. This fixes compatibility with local models (e.g., Gemma, Qwen) that produce capitalized function names like `Glob` or `Grep` instead of the expected lowercase `glob` or `grep`, which breaks agentic harnesses that require exact lowercase matches. Works for both streaming and non-streaming responses. Only enable this when using local models that produce incorrectly cased tool names; frontends like Claude Code expect the original casing. Requires `allowTools` to be `true` for tool calls to flow through. |
 
 -----
 
@@ -82,12 +87,14 @@ The `systemPrompt` and `prompt` fields can be made dynamic by using the followin
 * **Sub-Workflow Inputs:** `{agent1Input}`, `{agent2Input}`, ...
     * Values passed into this workflow from a parent `CustomWorkflow` node via its `scoped_variables` property.
 * **Date & Time:**
-    * `{todays_date_pretty}`: e.g., "September 01, 2025"
-    * `{todays_date_iso}`: e.g., "2025-09-01"
+    * `{todays_date_pretty}`: e.g., "January 01, 2026"
+    * `{todays_date_iso}`: e.g., "2026-01-01"
     * `{current_time_12h}`: e.g., "10:18 PM"
     * `{current_time_24h}`: e.g., "22:18"
-    * `{current_day_of_week}`: e.g., "Monday"
+    * `{current_day_of_week}`: e.g., "Thursday"
 * **Conversation History:**
+    * `{chat_user_prompt_conversation}` and `{tool_call_results}` supply the dialogue and linked tool records
+      in variables mode. See [Conversation XML and tool results](../Workflow_Variables.md#conversation-xml-and-tool-results).
     * `{chat_user_prompt_last_one}`: The last single turn as a raw string.
     * `{chat_user_prompt_last_five}`: The last five turns as a raw string.
     * `{chat_user_prompt_last_ten}`: The last ten turns as a raw string.
@@ -116,17 +123,16 @@ The `systemPrompt` and `prompt` fields can be made dynamic by using the followin
 
 ### **Full Syntax Example**
 
-This example demonstrates a complex, non-responder `Standard` node designed to act as an internal "thinking" step for an
-AI agent.
+This fourth node drafts an internal status report. A later responder can use the draft to answer the user.
 
 ```json
 {
-  "title": "LLM Thinking Over to User Request",
+  "title": "Check project milestones",
   "type": "Standard",
-  "systemPrompt": "System Information: Today is {current_day_of_week}, {todays_date_pretty}. The current time is {current_time_12h} {time_context_summary}\n\nYou are {ai_persona_name}, an advanced AI powered by a program called WilmerAI, which orchestrates multiple LLMs to work together to form a single unit; each of those LLMs makes up a part of your brain.\n\nYou are currently engaged in an online conversation, via a chat program, with a human user called {human_persona_name}.\n\nInformation about your personality and communication style can be found below:\n<your_profile>\n{agent3Output}\n</your_profile>\n\nInformation about {human_persona_name} can be found below:\n<user_profile>\n{agent2Output}\n</user_profile>",
-  "prompt": "Please consider the most recent twenty messages of your online conversation with {human_persona_name}:\n\n<recent_conversation>\n{chat_user_prompt_last_twenty}\n</recent_conversation>\n\nPlease think carefully about all of this by answering ALL of the following questions in complete sentences, in-depth and with great detail:\n- A) Please look at the timestamps of the last few messages. The most recent message may be a placeholder with your name, the message before that is {human_persona_name}'s message to you, and the message before that was your message to them. How long has it been since your last message to them, and the message they just sent?\n- B) What is the date, the day of the week, and the current time? According to their schedule, what would {human_persona_name} usually be doing right about now, if anything.\n- C) Please explain what {human_persona_name} meant in their last message to you.\n- D) Next consider the possibility of less easy to read cues like sarcasm, passive aggressiveness, etc that might change your interpretation of what they are saying, if you had happened to miss them. Carefully consider the possibility that you incorrectly read the intent behind the message. Please break down how the message might be misread. Does the new interpretation change your answer about what {human_persona_name} meant?\n- E) Carefully consider what the best way to respond might be. If the response requires solving a problem, please think step by step through the problem until a solution is found, and validate your solution. Otherwise, carefully consider any emotional or factual conditions around the conversation that would affect the response. Question your conclusion, and validate your conclusion.\n- F) Please write a draft response now. Take into consideration not just the conversation, but also any unexpected large gaps (several hours, or especially more than a day) in time since the previous messages. It's not always necessary to point them out, but it can be a valid conversation topic. If the response involves writing code or rewriting text for {human_persona_name}, please use placeholders for that information. The point of this draft is to focus on the unique verbiage that you would use in your response, not the technical solutions necessary for the final response.\n\nPlease work through the instructions now, and be sure to avoid repeating the same concept over and over in your response. If you've said something in a recent message, there is no reason to say it again. Assume the other person does not want to hear the same thing twice unless they specifically ask for it.\n\nIMPORTANT: Repetition is bad. Please be careful about using certain turns of phrase over and over, starting each message with similar introductions over and over, etc. Even if the past 10 messages all repeated something, do not repeat it here.",
+  "systemPrompt": "Today is {current_day_of_week}, {todays_date_pretty}. The time is {current_time_12h}. {time_context_summary}\nProject plan:\n{agent2Output}\nProgress report:\n{agent3Output}",
+  "prompt": "Read the recent updates below.\n{chat_user_prompt_last_twenty}\nA) How much time passed between the last two updates, if timestamps are available?\nB) Which milestones changed?\nC) Draft a status report and flag any missing information.",
   "endpointName": "Thinker-Endpoint",
-  "preset": "Thinker-Preset",
+  "preset": "Thinker-Endpoint",
   "maxResponseSizeInTokens": 12000,
   "addUserTurnTemplate": true,
   "returnToUser": false,
@@ -137,15 +143,12 @@ AI agent.
 ```
 
 * **`type`: `Standard`**: Explicitly defines the node type.
-* **`systemPrompt` and `prompt`**: These fields are heavily populated with variables. `{agent2Output}` and
-  `{agent3Output}` pull in context from previous nodes, while date/time and conversation history variables provide
-  immediate context.
-* **`endpointName` and `preset`**: Directs this specific request to a "Thinker-Endpoint" with a matching preset, which
-  might have settings (like high temperature) conducive to creative reasoning.
-* **`returnToUser`: `false`**: Crucially, this detailed thinking process is **not** sent to the user. Its entire output
-  will be captured as a variable (e.g., `{agent4Output}`) for a subsequent node to use.
-* **`addDiscussionIdTimestampsForLLM` and `useRelativeTimestamps`**: These are `true`, so the
-  `{chat_user_prompt_last_twenty}` variable and the underlying message history will be enriched with relative
-  timestamps, allowing the LLM to answer question "A" in the prompt.
+* The system prompt includes the project plan from `{agent2Output}`, the progress report from `{agent3Output}`
+  and the current date and time. The prompt adds the most recent twenty messages.
+* **`endpointName` and `preset`**: With the `_example_users` endpoint collection selected, the two fields
+  use `Thinker-Endpoint` and its embedded sampler settings.
+* With `returnToUser` set to `false`, the draft is available as `{agent4Output}` for the next node.
+* `addDiscussionIdTimestampsForLLM` and `useRelativeTimestamps` enable relative timestamps on the conversation
+  history. When timestamps are available, the model can use them to estimate the interval in question A.
 * **`addUserTurnTemplate`: `true`**: Ensures the complex prompt is correctly formatted as a single user turn for the
   target LLM.

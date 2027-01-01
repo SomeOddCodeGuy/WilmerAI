@@ -501,7 +501,7 @@ class TestInternalSaveSummaryMethod:
         )
 
         mock_dependencies["workflow_variable_service"].apply_variables.assert_not_called()
-        mock_read_chunks.assert_called_once()
+        mock_read_chunks.assert_not_called()
         mock_update_chunks.assert_called_once_with(
             [("overridden summary", "overridden_hash_789")],
             mock_dependencies["get_summary_path_mock"].return_value,
@@ -544,7 +544,7 @@ class TestInternalProcessChatSummaryMethod:
         """Tests that the current summary is returned if no new memories are found."""
         mock_mem_service = mock_dependencies["memory_service"]
         mock_mem_service.get_latest_memory_chunks_with_hashes_since_last_summary.return_value = []
-        mock_mem_service.get_current_summary.return_value = "existing summary"
+        mock_mem_service.get_summary_chunks.return_value = [("existing summary", "h0")]
 
         result = memory_handler._handle_process_chat_summary(base_context)
 
@@ -558,6 +558,7 @@ class TestInternalProcessChatSummaryMethod:
         mock_dispatch = mock_dependencies["llm_dispatch_service"]
 
         mock_mem_service.get_latest_memory_chunks_with_hashes_since_last_summary.return_value = [("new", "h1")]
+        mock_mem_service.get_summary_chunks.return_value = []
         mock_dispatch.dispatch.return_value = "new summary"
         # Mock the internal save method to isolate this test
         mocker.patch.object(memory_handler, '_save_summary_to_file')
@@ -565,7 +566,8 @@ class TestInternalProcessChatSummaryMethod:
         result = memory_handler._handle_process_chat_summary(base_context)
 
         mock_dispatch.dispatch.assert_called_once_with(context=base_context)
-        memory_handler._save_summary_to_file.assert_called_once_with(base_context, summary_override="new summary")
+        memory_handler._save_summary_to_file.assert_called_once_with(
+            base_context, summary_override="new summary", last_hash_override="h1", expected_summary=[])
         assert result == "new summary"
 
     def test_looping_and_final_batch(self, memory_handler, mock_dependencies, base_context, mocker):
@@ -579,7 +581,7 @@ class TestInternalProcessChatSummaryMethod:
 
         initial_memories = [("c1", "h1"), ("c2", "h2"), ("c3", "h3"), ("c4", "h4"), ("c5", "h5")]
         mock_mem_service.get_latest_memory_chunks_with_hashes_since_last_summary.return_value = initial_memories
-        mock_mem_service.get_current_summary.side_effect = ["s0", "s1", "s2"]
+        mock_mem_service.get_summary_chunks.return_value = [("s0", "h0")]
         mock_dispatch.dispatch.side_effect = ["s1", "s2", "s3"]
         mocker.patch.object(memory_handler, '_save_summary_to_file', autospec=True)
 
@@ -590,20 +592,20 @@ class TestInternalProcessChatSummaryMethod:
         ctx1 = mock_dispatch.dispatch.call_args_list[0].kwargs['context']
         assert ctx1.config['prompt'] == "Based on s0"
         assert ctx1.config['systemPrompt'] == "Summarize: c1\n------------\nc2"
-        memory_handler._save_summary_to_file.assert_any_call(base_context, summary_override="s1",
-                                                             last_hash_override="h2")
+        memory_handler._save_summary_to_file.assert_any_call(
+            base_context, summary_override="s1", last_hash_override="h2", expected_summary=[("s0", "h0")])
         # Check second call (loop 2)
         ctx2 = mock_dispatch.dispatch.call_args_list[1].kwargs['context']
         assert ctx2.config['prompt'] == "Based on s1"
         assert ctx2.config['systemPrompt'] == "Summarize: c3\n------------\nc4"
-        memory_handler._save_summary_to_file.assert_any_call(base_context, summary_override="s2",
-                                                             last_hash_override="h4")
+        memory_handler._save_summary_to_file.assert_any_call(
+            base_context, summary_override="s2", last_hash_override="h4", expected_summary=[("s1", "h2")])
         # Check third call (final batch)
         ctx3 = mock_dispatch.dispatch.call_args_list[2].kwargs['context']
         assert ctx3.config['prompt'] == "Based on s2"
         assert ctx3.config['systemPrompt'] == "Summarize: c5"
-        memory_handler._save_summary_to_file.assert_any_call(base_context, summary_override="s3",
-                                                             last_hash_override="h5")
+        memory_handler._save_summary_to_file.assert_any_call(
+            base_context, summary_override="s3", last_hash_override="h5", expected_summary=[("s2", "h4")])
         assert final_summary == "s3"
 
     def test_below_min_memories_returns_current_summary_without_dispatch(self, memory_handler, mock_dependencies,
@@ -617,7 +619,7 @@ class TestInternalProcessChatSummaryMethod:
         mock_mem_service.get_latest_memory_chunks_with_hashes_since_last_summary.return_value = [
             ("c1", "h1"), ("c2", "h2")
         ]
-        mock_mem_service.get_current_summary.return_value = "existing summary"
+        mock_mem_service.get_summary_chunks.return_value = [("existing summary", "h0")]
 
         result = memory_handler._handle_process_chat_summary(base_context)
 
@@ -630,7 +632,7 @@ class TestInternalFullChatSummaryMethod:
     def test_manual_config(self, memory_handler, mock_dependencies, base_context):
         """Tests 'FullChatSummary' with 'isManualConfig' set to true."""
         base_context.config = {"isManualConfig": True}
-        mock_read_chunks = mock_dependencies["read_chunks_mock"]
+        mock_read_chunks = mock_dependencies["memory_service"].get_summary_chunks
         mock_extract = mock_dependencies["extract_text_blocks_mock"]
         mock_read_chunks.return_value = [("summary text", "hash")]
         mock_extract.return_value = "extracted summary"
@@ -644,7 +646,7 @@ class TestInternalFullChatSummaryMethod:
     def test_manual_config_no_summary(self, memory_handler, mock_dependencies, base_context):
         """Tests 'FullChatSummary' with 'isManualConfig' and no existing summary file."""
         base_context.config = {"isManualConfig": True}
-        mock_dependencies["read_chunks_mock"].return_value = []
+        mock_dependencies["memory_service"].get_summary_chunks.return_value = []
 
         result = memory_handler._handle_full_chat_summary(base_context)
 

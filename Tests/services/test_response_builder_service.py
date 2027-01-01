@@ -158,8 +158,8 @@ def test_build_openai_models_response_ignores_active_workflow_override(mocker):
 
 def test_build_ollama_tags_response_ignores_active_workflow_override(mocker):
     """
-    Tests that the tags endpoint uses username only, not username:workflow,
-    even when there's an active workflow override.
+    Build each tag from the base username and the listed shared workflow,
+    ignoring the active workflow override.
     """
     mocker.patch('Middleware.api.api_helpers.get_model_name', return_value="test-user:active-workflow")
     mocker.patch('Middleware.utilities.config_utils.get_current_username', return_value="test-user")
@@ -512,12 +512,11 @@ class TestOllamaToolCallConversion:
         response = service.build_ollama_chat_response("", model_name="m", tool_calls=native_calls)
         assert response["message"]["tool_calls"] == native_calls
 
-    def test_unparseable_arguments_degrade_to_empty_object(self, service):
-        bad_calls = [{"function": {"name": "broken", "arguments": '{"unterminated'}}]
-        response = service.build_ollama_chat_response("", model_name="m", tool_calls=bad_calls)
-        assert response["message"]["tool_calls"] == [
-            {"function": {"name": "broken", "arguments": {}}}
-        ]
+    def test_unparseable_ollama_call_keeps_reply_without_requesting_execution(self, service):
+        calls = [{"function": {"name": "broken", "arguments": '{"unterminated'}}]
+        response = service.build_ollama_chat_response("Partial reply", model_name="m", tool_calls=calls)
+        assert response["message"] == {"role": "assistant", "content": "Partial reply"}
+        assert response["done"] is True
 
     def test_empty_and_missing_arguments_become_empty_object(self, service):
         calls = [{"function": {"name": "no_args", "arguments": ""}},

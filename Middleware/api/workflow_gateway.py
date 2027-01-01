@@ -1,4 +1,5 @@
 # Middleware/api/workflow_gateway.py
+"""Prepare frontend conversations and dispatch the selected workflow."""
 
 import json
 import os
@@ -7,6 +8,7 @@ from typing import Any, Dict, List, Generator, Optional, Union
 from flask import jsonify, Response
 
 from Middleware.api import api_helpers
+from Middleware.models.conversation_message import RepeatedToolResult, reported_tool_name
 from Middleware.services.prompt_categorization_service import PromptCategorizationService
 from Middleware.services.response_builder_service import ResponseBuilderService
 from Middleware.utilities import config_utils
@@ -21,17 +23,9 @@ from Middleware.utilities.sensitive_logging_utils import get_sensitive_logger
 logger = get_sensitive_logger(__name__)
 response_builder = ResponseBuilderService()
 
-# Machinery-injected turns must be one-shot: the model sees them exactly once,
-# as the trailing exchange of the request immediately following the
-# injection, where they act as corrective feedback ("your last reply had no
-# tool call"), and they are stripped from every conversation in which they
-# sit buried, so a small model never sees them as a repeatable pattern it
-# could adopt. Without the trailing visibility the model gets no signal that
-# anything happened and repeats the tool-less reply; with more than one
-# occurrence visible it starts imitating the injection as its own action
-# (run-5 failure mode). Genuine injections carry this tool-call id prefix;
-# the marker substring in tool-call arguments identifies machinery turns more
-# broadly, including model-emitted imitations of an earlier injection.
+# Keep the trailing exchange as feedback for the next turn. Repeating older
+# injected turns in history can teach the model to imitate them. The prefix
+# identifies injected calls. The argument marker can also match imitations.
 MACHINERY_TOOL_CALL_ID_PREFIX = "wilmer_liveness_"
 MACHINERY_MARKER = "[Wilmer]"
 
@@ -84,9 +78,8 @@ def _matches_configured_liveness_call(tool_call: Dict[str, Any],
     """
     Checks whether a tool call is exactly the configured liveness call.
 
-    Mirrors the injection side (response_handler._build_liveness_tool_calls):
-    the tool name is compared stripped, missing/non-dict configured arguments
-    count as ``{}``, and the call's arguments are accepted as either a dict
+    For compatibility with older conversations, strip the tool name and
+    treat missing or non-dict configured arguments as ``{}``. Accept either a dict
     (Ollama wire shape) or a JSON string (OpenAI wire shape).
 
     Args:
@@ -127,13 +120,13 @@ def _trailing_machinery_indices(messages: List[Any],
     The trailing exchange is the conversation's final assistant tool-call turn
     plus the ``role: "tool"`` results that follow it, ignoring any assistant
     filler appended after them: empty content, or the bare "Assistant:"
-    prompt used when chatCompleteAddUserAssistant is enabled. When that
-    turn contains a machinery call, the exchange is the one the frontend just
-    executed in direct response to a liveness injection, the single moment
-    the model must see it as corrective feedback.
+    prompt used when chatCompleteAddUserAssistant is enabled. A matching
+    trailing exchange can contain feedback for the current request.
 
     Args:
         messages (List[Any]): The raw ingested conversation.
+        liveness_config (Optional[Dict[str, Any]]): Legacy tool signature for matching
+            calls without a recognizable ID or marker, if configured.
 
     Returns:
         set: Indices of the trailing exchange's messages when its assistant
@@ -172,9 +165,8 @@ def strip_machinery_turns(messages: List[Dict[str, Any]],
     """
     Removes buried machinery no-op turns from an ingested conversation.
 
-    The trailing machinery exchange (the injection the frontend executed
-    immediately before this request) is kept intact as one-shot corrective
-    feedback (see ``_trailing_machinery_indices``). Everywhere else, assistant
+    Keep the trailing exchange as current feedback (see
+    ``_trailing_machinery_indices``). Everywhere else, assistant
     turns whose tool calls are machinery (see ``_is_machinery_tool_call``) lose
     those calls; a turn left with no genuine tool calls and no content is
     dropped entirely. Paired ``role: "tool"`` result messages are dropped with
@@ -184,6 +176,8 @@ def strip_machinery_turns(messages: List[Dict[str, Any]],
 
     Args:
         messages (List[Dict[str, Any]]): The raw ingested conversation.
+        liveness_config (Optional[Dict[str, Any]]): Legacy tool signature for matching
+            calls without a recognizable ID or marker, if configured.
 
     Returns:
         List[Dict[str, Any]]: The conversation with buried machinery turns
@@ -318,13 +312,7 @@ def _result_signature(message: Any) -> Optional[str]:
     return " ".join(content.split())
 
 
-# A small model that repeats one tool call verbatim, turn after turn, has
-# fallen into a repetition attractor: every copy of the exchange it sees in
-# history reinforces the next repeat, and identical empty results get
-# misread as tool failure. Collapsing the run removes the reinforcement and
-# the note tells the model, at the exact place it looks (the tool result),
-# that repeating the call is pointless. Three identical call/result pairs is
-# already pathological; two can be a legitimate retry.
+# Preserve a single retry in full. Longer runs share one result and a count.
 DUPLICATE_TOOL_CALL_COLLAPSE_THRESHOLD = 3
 
 
@@ -332,14 +320,9 @@ def collapse_duplicate_tool_calls(messages: List[Dict[str, Any]]) -> List[Dict[s
     """
     Collapses runs of identical tool-call exchanges in an ingested conversation.
 
-    A run is DUPLICATE_TOOL_CALL_COLLAPSE_THRESHOLD or more consecutive
-    exchanges (each an assistant turn making exactly one tool call followed
-    by its single result) where every call and every result in the run is
-    identical. The run is replaced by its first exchange, with a note appended
-    to the kept result stating how many times the call was repeated and that
-    further repeats will not change the outcome. Runs shorter than the
-    threshold, multi-call turns, differing arguments, and differing results
-    all pass through untouched.
+    Compare consecutive single calls by name, arguments and whitespace-normalized
+    results. At the threshold, retain the first pair and report the run length.
+    A matching result does not establish what a later poll will return.
 
     Args:
         messages (List[Dict[str, Any]]): The raw ingested conversation.
@@ -367,18 +350,21 @@ def collapse_duplicate_tool_calls(messages: List[Dict[str, Any]]) -> List[Dict[s
             probe += 2
 
         if run_length >= DUPLICATE_TOOL_CALL_COLLAPSE_THRESHOLD:
-            kept_call = messages[index]
-            kept_result = dict(messages[index + 1])
-            content = kept_result.get("content")
-            if not isinstance(content, str):
-                content = "" if content is None else str(content)
-            kept_result["content"] = (
-                f"{content}\n\n[Wilmer note: this exact tool call was made "
-                f"{run_length} consecutive times and every result was identical. "
-                f"Repeating it again will not change the outcome; take a different action.]"
-            )
-            result.append(kept_call)
-            result.append(kept_result)
+            result.append(messages[index])
+            repeated = RepeatedToolResult(messages[index + 1], run_length)
+            # Conflicting frontend reports must survive without changing wire keys or bookmarks.
+            called = messages[index]["tool_calls"][0]["function"]["name"]
+            first_name = reported_tool_name(repeated) or called
+            reports = set()
+            for feedback in messages[index + 1:probe:2]:
+                reports.add(getattr(feedback, 'is_error', feedback.get('is_error')) is True)
+                name = reported_tool_name(feedback)
+                if name and name != first_name:
+                    repeated.mixed_tool_names = True
+                    if first_name == called:
+                        repeated.tool_name = name
+            repeated.mixed_error_reports = len(reports) > 1
+            result.append(repeated)
             logger.info(
                 f"Collapsed a run of {run_length} identical tool-call exchanges from ingested conversation")
             index = probe
@@ -390,16 +376,13 @@ def collapse_duplicate_tool_calls(messages: List[Dict[str, Any]]) -> List[Dict[s
 
 
 def handle_user_prompt(request_id: str, prompt_collection: List[Dict[str, Any]], stream: bool, api_key: str = None,
-                       tools: list = None, tool_choice=None) -> Union[str, Generator[str, None, None]]:
+                       tools: list = None, tool_choice=None) -> Union[str, dict, Generator[str, None, None], None]:
     """
     Processes a user prompt by routing it to the appropriate workflow.
 
-    When the user has ``livenessToolCall`` configured, machinery no-op turns
-    (liveness injections and any model imitations of them) are stripped from
-    the conversation before routing, so internal nodes never see them, and
-    runs of identical tool-call exchanges are collapsed (see
-    strip_machinery_turns and collapse_duplicate_tool_calls). Users without
-    that setting never have their conversation rewritten.
+    With ``livenessToolCall`` configured, the gateway filters older
+    matching exchanges and compacts repeated tool results before routing.
+    Without that setting, it skips both history filters.
 
     The workflow is determined by the following mutually exclusive modes:
     1. Shared workflow selected by the API model field when shared mode is on
@@ -415,7 +398,8 @@ def handle_user_prompt(request_id: str, prompt_collection: List[Dict[str, Any]],
         tool_choice: Tool selection policy from the incoming request.
 
     Returns:
-        Union[str, Generator[str, None, None]]: The complete response string or a generator for streaming chunks.
+        str | dict | Generator[str, None, None] | None: Buffered text or a structured reply,
+            a stream of formatted chunks, or None if the workflow returns no response.
     """
     liveness_config = config_utils.get_liveness_tool_call()
     if liveness_config is not None:

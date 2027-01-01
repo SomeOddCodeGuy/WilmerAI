@@ -1,0 +1,7 @@
+[
+  {
+    "title": "Make one d20 check",
+    "type": "PythonModule",
+    "module_path": "Public/workflow_python_scripts/tabletop_d20.py"
+  }
+]

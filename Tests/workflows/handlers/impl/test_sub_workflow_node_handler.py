@@ -1,3 +1,4 @@
+import json
 from unittest.mock import Mock, call
 
 import pytest
@@ -315,21 +316,26 @@ def test_handle_custom_workflow_calls_manager(mocker, sub_workflow_handler, mock
     )
 
 
-def test_handle_custom_workflow_with_default_workflow_name(mocker, sub_workflow_handler, mock_workflow_manager):
-    """Verify handle_custom_workflow uses default name when workflowName is missing."""
-    # Mock return values consistent with a non-streaming context (default for create_mock_context)
-    mocker.patch.object(sub_workflow_handler, '_prepare_workflow_overrides',
-                        return_value=(None, None, True, False))
-    mocker.patch.object(sub_workflow_handler, '_prepare_scoped_inputs', return_value=[])
+@pytest.mark.parametrize("config", [
+    {}, {"workflowName": None}, {"workflowName": ""}, {"workflowName": " \t"},
+    {"type": "ConversationChunkProcessor", "id": "batch", "workflowName": " "},
+])
+def test_missing_child_name_prevents_dispatch(sub_workflow_handler, mock_workflow_manager,
+                                              mock_variable_service, config):
+    context = create_mock_context({"type": "CustomWorkflow", "scoped_variables": ["{agent1Output}"], **config})
 
-    config = {}  # No workflowName
-    context = create_mock_context(config)
+    with pytest.raises(ValueError, match="workflowName"):
+        sub_workflow_handler.handle(context)
 
-    sub_workflow_handler.handle_custom_workflow(context)
+    mock_variable_service.apply_variables.assert_not_called()
+    mock_workflow_manager.run_custom_workflow.assert_not_called()
 
-    # Check that the default workflow name is used
-    call_args = mock_workflow_manager.run_custom_workflow.call_args
-    assert call_args.kwargs['workflow_name'] == "No_Workflow_Name_Supplied"
+
+@pytest.mark.parametrize("name", ["No_Workflow_Name_Supplied", " Child workflow "])
+def test_explicit_child_name_is_preserved(sub_workflow_handler, mock_workflow_manager, name):
+    context = create_mock_context({"type": "CustomWorkflow", "workflowName": name})
+    sub_workflow_handler.handle(context)
+    assert mock_workflow_manager.run_custom_workflow.call_args.kwargs["workflow_name"] == name
 
 
 def test_handle_custom_workflow_without_folder_override(mocker, sub_workflow_handler, mock_workflow_manager):
@@ -382,7 +388,8 @@ def test_handle_custom_workflow_forwards_tools_tool_choice_and_api_key(mocker, s
     ("unknown_route", "DefaultWorkflow"),  # Fallback to default
     ("", "DefaultWorkflow"),  # Empty string fallback
     ("    route_a    ", "WorkflowA"),  # Whitespace handling
-    ("another_unknown", "No_Workflow_Name_Supplied")  # Fallback when no default
+    ("route_b", "No_Workflow_Name_Supplied"),
+    ("blank", "DefaultWorkflow"),
 ])
 def test_handle_conditional_selects_correct_workflow(mocker, sub_workflow_handler, mock_variable_service,
                                                      mock_workflow_manager, key_value, expected_workflow):
@@ -399,14 +406,11 @@ def test_handle_conditional_selects_correct_workflow(mocker, sub_workflow_handle
         "conditionalKey": "{some_variable}",
         "conditionalWorkflows": {
             "route_a": "WorkflowA",
-            "route_b": "WorkflowB",
+            "route_b": "No_Workflow_Name_Supplied",
+            "blank": " \t",
             "default": "DefaultWorkflow"
         }
     }
-
-    # Remove default for the specific test case that needs it
-    if key_value.strip().lower() == "another_unknown":
-        del config["conditionalWorkflows"]["default"]
 
     context = create_mock_context(config)
     sub_workflow_handler.handle_conditional_custom_workflow(context)
@@ -500,111 +504,59 @@ def test_handle_conditional_missing_conditional_key(mocker, sub_workflow_handler
     mock_variable_service.apply_variables.assert_not_called()
 
 
-def test_handle_conditional_empty_workflows_map(mocker, sub_workflow_handler, mock_variable_service,
-                                                mock_workflow_manager):
-    """Verify behavior when conditionalWorkflows is empty."""
-    mocker.patch.object(sub_workflow_handler, '_prepare_workflow_overrides',
-                        return_value=(None, None, True, False))
-    mocker.patch.object(sub_workflow_handler, '_prepare_scoped_inputs', return_value=[])
-
-    mock_variable_service.apply_variables.return_value = "some_key"
-
-    config = {
+@pytest.mark.parametrize("routes", [
+    {}, {"other": "OtherWorkflow"}, {"Default": None}, {"DEFAULT": " \t"},
+    {"route": ""}, {"route": " "}, {"route": None},
+])
+def test_conditional_missing_target_prevents_dispatch(sub_workflow_handler, mock_variable_service,
+                                                      mock_workflow_manager, routes):
+    mock_variable_service.apply_variables.return_value = "route"
+    context = create_mock_context({
+        "type": "ConditionalCustomWorkflow",
         "conditionalKey": "{var}",
-        "conditionalWorkflows": {}  # Empty map
-    }
-    context = create_mock_context(config)
+        "conditionalWorkflows": routes,
+        "scoped_variables": ["{agent1Output}"],
+    })
 
-    sub_workflow_handler.handle_conditional_custom_workflow(context)
+    with pytest.raises(ValueError, match="Default.*UseDefaultContentInsteadOfWorkflow"):
+        sub_workflow_handler.handle(context)
 
-    # Should use the hardcoded default
-    call_args = mock_workflow_manager.run_custom_workflow.call_args
-    assert call_args.kwargs['workflow_name'] == "No_Workflow_Name_Supplied"
-
-
-# ---------------------------------------------------------------------------
-# START: Tests for 'UseDefaultContentInsteadOfWorkflow' feature
-# ---------------------------------------------------------------------------
-
-@pytest.mark.parametrize("is_streaming", [True, False])
-def test_handle_conditional_uses_default_content_when_no_match(mocker, sub_workflow_handler, mock_variable_service,
-                                                               mock_workflow_manager, is_streaming):
-    """
-    Verify it returns static default content when no workflow matches, for both streaming and non-streaming.
-    """
-    # Mock the static content streamer for the streaming case
-    mock_streamer = mocker.patch('Middleware.workflows.handlers.impl.sub_workflow_handler.stream_static_content',
-                                 return_value="stream_generator")
-
-    # When apply_variables is called for the conditional key, return a value that won't match.
-    # When called for the default content, it should just return the content itself.
-    def apply_vars_side_effect(value, context):
-        if value == "{some_variable}":
-            return "unmatched_route"
-        if value == "Sorry, no match found.":
-            return "Sorry, no match found."
-        return value
-
-    mock_variable_service.apply_variables.side_effect = apply_vars_side_effect
-
-    config = {
-        "conditionalKey": "{some_variable}",
-        "conditionalWorkflows": {
-            "route_a": "WorkflowA"
-        },
-        "UseDefaultContentInsteadOfWorkflow": "Sorry, no match found."
-    }
-    context = create_mock_context(config, stream=is_streaming)
-
-    result = sub_workflow_handler.handle_conditional_custom_workflow(context)
-
+    mock_variable_service.apply_variables.assert_called_once_with("{var}", context)
     mock_workflow_manager.run_custom_workflow.assert_not_called()
-    if is_streaming:
-        mock_streamer.assert_called_once_with("Sorry, no match found.")
-        assert result == "stream_generator"
-    else:
-        mock_streamer.assert_not_called()
-        assert result == "Sorry, no match found."
 
 
 @pytest.mark.parametrize("is_streaming", [True, False])
-def test_handle_conditional_uses_default_content_with_variables(mocker, sub_workflow_handler, mock_variable_service,
-                                                                mock_workflow_manager, is_streaming):
-    """
-    Verify it resolves variables in default content, for both streaming and non-streaming.
-    """
-    mock_streamer = mocker.patch('Middleware.workflows.handlers.impl.sub_workflow_handler.stream_static_content',
-                                 return_value="stream_generator")
-
-    # Define mock behavior for the variable service
-    def apply_vars_side_effect(value, context):
-        if value == "{some_variable}":
-            return "unmatched_route"
-        if value == "Sorry, {agent1Output} is not supported.":
-            return "Sorry, Rust is not supported."
-        return value
-
-    mock_variable_service.apply_variables.side_effect = apply_vars_side_effect
-
+@pytest.mark.parametrize("template, expected", [
+    ("Sorry, no match found.", "Sorry, no match found."),
+    ("Sorry, {agent1Output} is not supported.", "Sorry, Rust is not supported."),
+])
+def test_handle_conditional_resolves_default_content(mocker, sub_workflow_handler, mock_variable_service,
+                                                      mock_workflow_manager, is_streaming, template, expected):
+    """Return literal or substituted fallback text without dispatching a child."""
+    mocker.patch("Middleware.common.instance_global_variables.get_api_type", return_value="openaichatcompletion")
+    mocker.patch("Middleware.workflows.streaming.response_handler.get_is_chat_complete_add_user_assistant",
+                 return_value=False)
+    mocker.patch("Middleware.api.api_helpers.get_model_name", return_value="sample")
+    mocker.patch("Middleware.utilities.streaming_utils.time.sleep")
+    mock_variable_service.apply_variables.side_effect = lambda value, ctx: value.format(**ctx.agent_outputs)
     config = {
-        "conditionalKey": "{some_variable}",
+        "conditionalKey": "unmatched_route",
         "conditionalWorkflows": {"route_a": "WorkflowA"},
-        "UseDefaultContentInsteadOfWorkflow": "Sorry, {agent1Output} is not supported."
+        "UseDefaultContentInsteadOfWorkflow": template,
     }
     context = create_mock_context(config, stream=is_streaming, agent_outputs={"agent1Output": "Rust"})
 
     result = sub_workflow_handler.handle_conditional_custom_workflow(context)
 
     mock_workflow_manager.run_custom_workflow.assert_not_called()
-    # Ensure apply_variables was called for the default content template
-    mock_variable_service.apply_variables.assert_any_call("Sorry, {agent1Output} is not supported.", context)
-
+    mock_variable_service.apply_variables.assert_any_call(template, context)
     if is_streaming:
-        mock_streamer.assert_called_once_with("Sorry, Rust is not supported.")
-        assert result == "stream_generator"
+        chunks = list(result)
+        assert chunks[-1] == "data: [DONE]\n\n"
+        choices = [json.loads(chunk.removeprefix("data: "))["choices"][0] for chunk in chunks[:-1]]
+        assert "".join(choice["delta"].get("content", "") for choice in choices) == expected
     else:
-        mock_streamer.assert_not_called()
-        assert result == "Sorry, Rust is not supported."
+        assert result == expected
 
 
 def test_handle_conditional_ignores_default_content_when_match_found(mocker, sub_workflow_handler,
@@ -699,11 +651,6 @@ def test_handle_conditional_empty_string_default_content_is_a_noop_not_a_fallthr
     mock_workflow_manager.run_custom_workflow.assert_not_called()
 
 
-# -------------------------------------------------------------------------
-# END: Tests for 'UseDefaultContentInsteadOfWorkflow' feature
-# -------------------------------------------------------------------------
-
-
 def test_handle_conditional_streaming_matched_workflow_forwards_streaming_flags(sub_workflow_handler,
                                                                                 mock_workflow_manager,
                                                                                 mock_variable_service):
@@ -716,11 +663,12 @@ def test_handle_conditional_streaming_matched_workflow_forwards_streaming_flags(
         "conditionalWorkflows": {"route_a": "WorkflowA"}
     }
     context = create_mock_context(config, stream=True)
-    mock_workflow_manager.run_custom_workflow.return_value = "streamed_result"
+    child_stream = (chunk for chunk in ["data: [DONE]\n\n"])
+    mock_workflow_manager.run_custom_workflow.return_value = child_stream
 
     result = sub_workflow_handler.handle(context)
 
-    assert result == "streamed_result"
+    assert result is child_stream
     call_args = mock_workflow_manager.run_custom_workflow.call_args
     assert call_args.kwargs['workflow_name'] == "WorkflowA"
     assert call_args.kwargs['non_responder'] is None

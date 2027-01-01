@@ -99,8 +99,10 @@ A request to an LLM follows a clear, sequential path from service instantiation 
 
     * **Streaming**: A generator that yields standardized dictionaries, like `{'token': '...', 'finish_reason': '...'}`.
       When the LLM produces tool calls, chunks may also contain a `'tool_calls'` key.
-    * **Non-streaming**: A single raw string containing the full generated text, or a dictionary with `'content'`,
-      `'tool_calls'`, and `'finish_reason'` keys when the LLM response includes tool calls.
+    * **Non-streaming**: The available text as a string. The handlers listed in section 6 use
+      `CappedText` for reported output limits.
+      For uncapped tool calls allowed by the request, the handler returns a dictionary with `'content'`,
+      `'tool_calls'` and `'finish_reason'` keys.
 
 Final formatting and content cleaning (e.g., removing `<think>` tags) are the responsibility of higher-level components,
 such as a `$WorkflowProcessor$` or `$StreamingResponseHandler$`, which consume this raw output.
@@ -192,8 +194,9 @@ such as a `$WorkflowProcessor$` or `$StreamingResponseHandler$`, which consume t
 Chat completion handlers (`OllamaChatHandler`, `OpenAiApiHandler`, `ClaudeApiHandler`) detect the
 `"images"` key and format images appropriately for each API in their `_build_messages_from_conversation` methods.
 For `OpenAiApiHandler` and `ClaudeApiHandler`, the shared traversal and the text-only error fallback live in
-`handlers/base/image_injection.py`; each handler supplies its own block format (`_process_single_image_source`),
-image placement (Claude prepends, OpenAI appends), and API-visible fallback note text.
+`handlers/base/image_injection.py`; each handler supplies its own block format (`_process_single_image_source`)
+and image placement (Claude prepends, OpenAI appends). If image conversion raises an exception,
+the fallback sends text without adding a diagnostic to the prompt.
 `KoboldCppApiHandler` also supports images in its completions payload; the OpenAI completions handler does not.
 The `LlmApiService` gatekeeper
 strips the `"images"` key from all messages when `llm_takes_images` is False. It also computes an effective image flag
@@ -208,12 +211,57 @@ The `Standard` node supports direct image passthrough via `acceptImages: true` i
 `LLMDispatchService.dispatch()`. Inside dispatch, `_apply_image_limit()` trims images from oldest to newest across
 the message collection or the gathered image list, depending on code path.
 
-The `ImageProcessor` workflow node supports optional per-discussion caching of vision responses via the
-`saveVisionResponsesToDiscussionId` property. When enabled, vision LLM responses are stored in
-`{discussion_id}/vision_responses.json` (keyed by a hash of the message's role, content, and sorted image data).
-Cache reads/writes use `read_vision_responses` / `write_vision_responses` in `file_utils.py`, and the hash function
-is `hash_message_with_images` in `hashing_utils.py`. For both cached misses and uncached processing, the node passes
-each already-selected image to `LLMDispatchService.dispatch()` through `explicit_images`. This keeps workflow-variable
+With `saveVisionResponsesToDiscussionId: true` and a nonblank discussion ID, `ImageProcessor`
+checks saved captions across the supplied history. Only new vision calls are limited to the last
+`visionScanMessageLimit` messages (default 20). With `addAsUserMessage`, each description follows
+its source and shares its XML history budget. Otherwise the node returns descriptions from the
+last ten positions.
+
+`VisionCaptionSelection` in `Middleware/services/vision_caption_selection_service.py` links a
+description to a unique role and message text together with the preceding non-system turn.
+
+For a tool result with an ID, exactly one earlier call in the current user turn must have that ID.
+Any reported name must agree with that call. Without a result ID, the reported name must identify one call in the immediately preceding
+assistant call group. The reference uses fingerprints of the user request text, IDs, function
+name, arguments and result error status. It stores no copy of the request or arguments.
+A missing user turn, ambiguous match or conflicting names or error flags on grouped results prevent
+reuse without an attachment. References that did not identify the user request need a matching
+tool image to establish the link.
+
+A tool reference can also carry the requesting user's image group fingerprint. Wilmer compares
+it with the supplied request images or the group behind a restored request caption. A different
+group, or a known group with no saved fingerprint to check, invalidates the old tool link.
+When the link records a request image but Wilmer cannot verify its group, the node neither
+restores nor creates a link for that result. A supplied tool image can still use its own
+cached caption. Supplying both images lets Wilmer link them again. If the frontend never
+sends a replacement, Wilmer cannot detect that edit.
+
+When the image is still present, the attachment group determines which caption to use.
+A matching older entry can acquire its link without calling the model again. An older entry
+alone cannot identify a turn after the frontend drops the attachment. Older entries have no
+completion marker. Keep `addDiscussionIdTimestampsForLLM` off on the image node so that the
+node works on the original history rather than a timestamped copy.
+
+The existing `vision_responses.json` string map holds captions and fingerprint references.
+`hash_message_with_images` remains the lookup for existing captions. A reference points to the
+caption key and includes fingerprints for its content and image group. The link stores no raw
+message text or images. `read_vision_responses` and `write_vision_responses` use the discussion's
+existing storage and encryption settings. Lookups do not create discussion folders.
+
+Two image groups can share a legacy key when their concatenated contents match. Wilmer keeps
+a fingerprint of the original grouping when a link changes and uses a separate key for a
+known conflicting group.
+
+The node saves a new caption only if every image has nonblank text without a reported output
+limit. Partial descriptions remain usable on the current turn. An unreadable cache is bypassed
+and a write error leaves current descriptions available. A replacement can invalidate the old
+link even if generation fails. Persisting that change requires a readable, writable cache.
+Vision dispatch errors propagate by default. With `maintenanceFailurePolicy: "optional"`,
+the workflow can continue with available descriptions. Cancellation still stops processing.
+
+Without caching, the node scans all supplied messages, including earlier turns and tool results.
+For both cached misses and uncached processing, the node passes each selected image to
+`LLMDispatchService.dispatch()` through `explicit_images`. This keeps workflow-variable
 rendering on the full temporary conversation while preventing the authored-prompt image lookback from dropping an
 image whose source message is older than that lookback.
 
@@ -260,17 +308,21 @@ non-OpenAI backends are responsible for converting to and from their native form
 
 ### Payload Preparation
 
-`_prepare_payload` on `$BaseChatCompletionsHandler$` accepts optional `tools` and `tool_choice` keyword arguments. When
-provided, these are included in the outgoing payload. Each concrete handler may convert them to the backend's native
-format:
+`_prepare_payload` on `$BaseChatCompletionsHandler$` accepts optional `tools` and `tool_choice` keyword arguments.
+The OpenAI chat route reads `tool_choice` from the request. The Ollama chat route (`/api/chat`) ignores it.
+`LLMDispatchService` forwards the policy only for nodes with `allowTools: true`. Each backend handler
+prepares its native payload for passthrough calls.
 
 * **`$OpenAiApiHandler$`**: Passes `tools` and `tool_choice` through unchanged, as they are already in OpenAI format.
 * **`$ClaudeApiHandler$`**: Converts tool definitions via `_convert_tools_to_claude_format()`, which transforms the
   OpenAI structure (`{"type": "function", "function": {"name": ..., "parameters": ...}}`) into Claude's structure
   (`{"name": ..., "input_schema": ...}`). Similarly, `_convert_tool_choice_to_claude_format()` maps OpenAI's
   `tool_choice` strings and objects to Claude's equivalents (e.g., `"auto"` becomes `{"type": "auto"}`).
-* **`$OllamaChatHandler$`**: Passes `tools` and `tool_choice` through directly, as Ollama accepts OpenAI-format tool
-  definitions.
+* **`$OllamaChatHandler$`**: Sends OpenAI-format tool definitions without a `tool_choice` field. Like Claude,
+  it omits definitions for `tool_choice: "none"`.
+
+When the shared handler receives `tool_choice: "none"`, it discards unsolicited calls from both streamed
+and buffered responses.
 
 ### Conversation Replay (Tool Round Trips)
 
@@ -307,14 +359,23 @@ normalizes its backend's streaming output:
 
 ### Non-Streaming Responses (`_parse_non_stream_response`)
 
-`_parse_non_stream_response` returns `Union[str, Dict[str, Any]]`. When the response contains tool calls, it returns
+`_parse_non_stream_response` returns `Union[str, Dict[str, Any]]`. When the response contains uncapped tool calls, it returns
 a dictionary with three keys:
 
 * `content` (str): Any text content from the response.
 * `tool_calls` (list): Tool calls in OpenAI format.
 * `finish_reason` (str): Typically `"tool_calls"` when tool calls are present.
 
-When no tool calls are present, the method returns a plain string as before.
+Ordinary text responses are strings. When OpenAI chat, Claude or Ollama chat reports `length`
+or `max_tokens`, the handler withholds calls and returns the available text as `CappedText`, a
+`str` subclass. OpenAI text completions and Ollama generate also mark capped buffered text.
+These rules apply to the responding endpoint, including a configured backup. Reaching the limit
+alone does not trigger failover. Check the marker before parsing a structured action or saving
+a generated summary. `WorkflowProcessor` preserves the marker across buffered output cleaning
+and generation prompt reconstruction. Custom string transformations can lose it. For marked text,
+`ResponseBuilderService` reports `"length"` in OpenAI `finish_reason` and Ollama `done_reason`.
+Text can be empty if the provider returned only a call. In an OpenAI stream, call fragments can arrive
+before the limit is known. Clients should wait for the final status and discard incomplete calls.
 
 The same normalization rules apply: Claude and Ollama handlers convert their native tool call structures to OpenAI
 format before returning. Ollama specifically converts `arguments` from a dict to a JSON string to match OpenAI's
@@ -372,14 +433,20 @@ chunk; after any chunk is yielded, the service propagates the failure without re
 ### Invalid OpenAI Chat Responses
 
 `OpenAiApiHandler._parse_non_stream_response()` raises `InvalidLlmResponseError` (a `ValueError` subclass) when
-the top-level value is not an object, `choices` is missing/not a nonempty array, its first entry is not an object,
-or `choices[0].message` is missing/not an object. Present content must be a string or null. Present `tool_calls`
-must be an array of objects or null. These exceptions describe the failing structure without embedding the response
-body. The service can use an explicitly configured backup; without one, the error reaches the caller.
+the response or first choice is not an object, or `choices` is missing, empty or not an array.
+If the first choice reports `length` or `max_tokens`, the parser withholds calls and returns
+`CappedText` with the available string or empty text, even if the message is missing or malformed.
 
-A structurally valid message with absent, null, or empty content returns an empty string. Tool-only messages
-return the structured tool result. Cancellation remains separate from malformed responses. Envelope validation
-does not inspect tool argument semantics.
+Otherwise `message` must be an object. Present `content` must be a string or null and present
+`tool_calls` must be an array of objects or null. Violations raise `InvalidLlmResponseError`.
+This check does not validate arguments. With no calls, absent, null or empty content yields
+empty text. Cancellation is separate.
+
+With `tool_choice: "none"`, a prohibited call can leave an ordinary reply without visible
+text after configured thinking and prefix removal. Before output starts, a configured chat backup may
+handle the request. Each backup must accept the conversation. If only the filtered call
+remains, the OpenAI frontend reports `content_filter` with no reply text. This is a local
+filtering decision. An empty reply by itself does not request another generation.
 
 ### Egress Guard
 
@@ -395,8 +462,7 @@ before delegating (`_classify_backup_host`, parsing the backup endpoint's `endpo
 
 - **local** (loopback / RFC1918-private / link-local IP, or `localhost`/`*.localhost`): allowed silently.
 - **remote** (a public IP literal or a hostname with any public DNS result): **blocked** with a `$RuntimeError$` unless the backup endpoint sets
-  `allowRemoteBackup: true`. This is safe-by-default: a transient local failure cannot silently send the prompt to a
-  public address.
+  `allowRemoteBackup: true`.
 - **unknown** (a hostname whose DNS lookup fails or returns no usable addresses): allowed, but logged at `$WARNING$`
   as possible off-machine egress. Hostnames are resolved synchronously; a name whose results are all local is local.
 
@@ -431,7 +497,7 @@ failover.
 ### Lifecycle and Logging
 
 * Each failover hop logs a `$WARNING$` on the `$Middleware.llmapis.llm_api$` logger with the primary name, the
-  exception type and message, and the backup name being attempted.
+  exception type and the backup name being attempted.
 * A stream failure after tokens have already been emitted logs an `$ERROR$` explaining that failover is not possible.
 * Cycles raise `$RuntimeError$` naming the offending endpoint chain.
 * Non-streaming failure closes the primary and clears `$is_busy_flag$` before delegation. Streaming releases the

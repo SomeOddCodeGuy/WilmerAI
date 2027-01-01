@@ -2,7 +2,7 @@
   "modelNameForDisplayOnly": "Fast-Reasoning",
   "endpoint": "http://127.0.0.1:5001",
   "apiTypeConfigFileName": "LlamaCppServer",
-  "maxContextTokenSize": 32786,
+  "maxContextTokenSize": 65536,
   "modelNameToSendToAPI": "",
   "promptTemplate": "llama3",
   "addGenerationPrompt": true,
@@ -27,7 +27,7 @@
       "<|END_RESPONSE|>"
     ],
     "chat_template_kwargs": {
-      "thinking_budget": 16384
+      "thinking_budget": 8000
     }
   }
 }

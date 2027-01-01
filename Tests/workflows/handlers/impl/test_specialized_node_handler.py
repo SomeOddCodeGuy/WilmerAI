@@ -4,8 +4,12 @@ import pytest
 
 from Middleware.common import instance_global_variables
 from Middleware.exceptions.early_termination_exception import EarlyTerminationException
+from Middleware.models.generated_text import CappedText
+from Middleware.services.cancellation_service import cancellation_service
 from Middleware.services.locking_service import LockingService
+from Middleware.utilities.hashing_utils import hash_message_with_images
 from Middleware.utilities.streaming_utils import stream_static_content
+from Middleware.workflows.handlers.impl import specialized_node_handler as handlers
 from Middleware.workflows.handlers.impl.specialized_node_handler import SpecializedNodeHandler
 from Middleware.workflows.models.execution_context import ExecutionContext
 
@@ -644,6 +648,14 @@ class TestHandleImageProcessorNode:
             assert call_obj.kwargs['explicit_images'] == [image]
 
 
+def assert_linked_caption(cache, message, description):
+    """Check one stored description and a single source reference to it."""
+    key = hash_message_with_images(message)
+    assert cache[key] == description
+    assert list(cache.values()).count(description) == 1
+    assert sum(value.startswith(f"vision-source-ref-v1:{key}:") for value in cache.values()) == 1
+
+
 class TestHandleImageProcessorNodeWithCaching:
     """Tests the ImageProcessor node with vision response caching enabled."""
 
@@ -659,18 +671,84 @@ class TestHandleImageProcessorNodeWithCaching:
         assert result == "legacy desc"
         mock_dispatch.assert_called_once()
 
-    @patch('Middleware.workflows.handlers.impl.specialized_node_handler.LLMDispatchService.dispatch')
-    def test_caching_noop_when_discussion_id_is_none(self, mock_dispatch, specialized_handler, base_context):
-        """When discussion_id is None, falls back to legacy even if saveVisionResponsesToDiscussionId is true."""
-        base_context.config = {"saveVisionResponsesToDiscussionId": True}
-        base_context.discussion_id = None
+    @pytest.mark.parametrize("discussion_id", [None, "", "  "])
+    def test_stateless_vision_never_opens_cache(self, mocker, specialized_handler, base_context, discussion_id):
+        path = mocker.patch.object(handlers, "get_discussion_vision_responses_file_path", side_effect=AssertionError)
+        mocker.patch.object(handlers.LLMDispatchService, "dispatch", side_effect=[" ", "caption"])
+        base_context.config = {"saveVisionResponsesToDiscussionId": True, "addAsUserMessage": True}
+        base_context.discussion_id = discussion_id
         base_context.messages = [{"role": "user", "content": "hi", "images": ["img1"]}]
-        mock_dispatch.return_value = "legacy desc"
+        assert specialized_handler.handle_image_processor_node(base_context) == ""
+        assert len(base_context.messages) == 1
+        assert specialized_handler.handle_image_processor_node(base_context) == "caption"
+        assert "caption" in base_context.messages[1]["content"]
+        path.assert_not_called()
 
-        result = specialized_handler.handle_image_processor_node(base_context)
+    @pytest.mark.parametrize("initial,partial", [
+        (["", "  "], ""),
+        (["first", None], "first"),
+        (["first", CappedText("A blue")], "first\n-------------\nA blue"),
+    ])
+    def test_incomplete_group_retries_and_then_hits_cache(
+            self, mocker, specialized_handler, base_context, initial, partial):
+        message = {"role": "user", "content": "describe", "images": ["a", "b"]}
+        key = hash_message_with_images(message)
+        saved = {"other": "unrelated"}
+        if not partial:
+            saved[key] = " "
+        mocker.patch.object(handlers, "get_discussion_vision_responses_file_path", return_value="cache")
+        mocker.patch.object(handlers, "read_vision_responses", side_effect=lambda *a, **kw: saved.copy())
+        write = mocker.patch.object(handlers, "write_vision_responses",
+                                   side_effect=lambda path, data, **kw: saved.update(data))
+        dispatch = mocker.patch.object(handlers.LLMDispatchService, "dispatch", side_effect=initial + ["one", "two"])
+        base_context.config = {"saveVisionResponsesToDiscussionId": True, "addAsUserMessage": True,
+                               "message": "[IMAGE_BLOCK]"}
+        base_context.messages = [message]
+        assert specialized_handler.handle_image_processor_node(base_context) == partial
+        assert base_context.messages[1:] == ([{"role": "user", "content": partial}] if partial else [])
+        write.assert_not_called()
 
-        assert result == "legacy desc"
-        mock_dispatch.assert_called_once()
+        complete = "one\n-------------\ntwo"
+        for _ in range(2):
+            base_context.messages = [message]
+            assert specialized_handler.handle_image_processor_node(base_context) == complete
+            assert base_context.messages[1]["content"] == complete
+        assert len(saved) == 3 and saved["other"] == "unrelated"
+        assert_linked_caption(saved, message, complete)
+        assert dispatch.call_count == 4
+        write.assert_called_once()
+
+    @pytest.mark.parametrize("failure", [PermissionError(), ValueError("bad JSON"), [], {"key": [1]}])
+    def test_unreadable_cache_still_describes_images_without_overwriting(
+            self, mocker, specialized_handler, base_context, failure):
+        mocker.patch.object(handlers, "get_discussion_vision_responses_file_path", return_value="cache")
+        original = {"other": "old caption"}
+        mocker.patch.object(handlers, "read_vision_responses", side_effect=[failure, original, original.copy()])
+        write = mocker.patch.object(handlers, "write_vision_responses")
+        mocker.patch.object(handlers.LLMDispatchService, "dispatch", side_effect=["current caption", "new caption"])
+        base_context.config = {"saveVisionResponsesToDiscussionId": True}
+        base_context.messages = [{"role": "user", "content": "describe", "images": ["img"]}]
+        assert specialized_handler.handle_image_processor_node(base_context) == "current caption"
+        write.assert_not_called()
+        base_context.messages.append({"role": "user", "content": "follow-up"})
+        assert specialized_handler.handle_image_processor_node(base_context) == "new caption"
+        saved = write.call_args.args[1]
+        write.assert_called_once_with("cache", saved, encryption_key=None)
+        assert len(saved) == 3 and saved["other"] == "old caption"
+        assert_linked_caption(saved, base_context.messages[0], "new caption")
+
+    def test_cancelled_caption_is_neither_saved_nor_injected(self, mocker, specialized_handler, base_context):
+        mocker.patch.object(handlers, "get_discussion_vision_responses_file_path", return_value="cache")
+        mocker.patch.object(handlers, "read_vision_responses", return_value={})
+        write = mocker.patch.object(handlers, "write_vision_responses")
+        dispatch = mocker.patch.object(handlers.LLMDispatchService, "dispatch", return_value="late")
+        mocker.patch.object(cancellation_service, "is_cancelled", side_effect=lambda _: dispatch.called)
+        base_context.config = {"saveVisionResponsesToDiscussionId": True, "addAsUserMessage": True}
+        base_context.messages = [{"role": "user", "content": "describe", "images": ["img"]}]
+        with pytest.raises(EarlyTerminationException):
+            specialized_handler.handle_image_processor_node(base_context)
+        assert len(base_context.messages) == 1
+        write.assert_not_called()
 
     @patch('Middleware.workflows.handlers.impl.specialized_node_handler.write_vision_responses')
     @patch('Middleware.workflows.handlers.impl.specialized_node_handler.read_vision_responses', return_value={})
@@ -690,47 +768,53 @@ class TestHandleImageProcessorNodeWithCaching:
         mock_dispatch.assert_called_once()
         mock_write.assert_called_once()
         written_data = mock_write.call_args[0][1]
-        assert len(written_data) == 1
-        assert "new description" in written_data.values()
+        assert len(written_data) == 2
+        assert_linked_caption(written_data, base_context.messages[0], "new description")
 
     @patch('Middleware.workflows.handlers.impl.specialized_node_handler.write_vision_responses')
     @patch('Middleware.workflows.handlers.impl.specialized_node_handler.read_vision_responses')
     @patch('Middleware.workflows.handlers.impl.specialized_node_handler.get_discussion_vision_responses_file_path',
            return_value='/mock/disc_vision_responses.json')
-    @patch('Middleware.workflows.handlers.impl.specialized_node_handler.hash_message_with_images',
-           return_value="cached_hash")
     @patch('Middleware.workflows.handlers.impl.specialized_node_handler.LLMDispatchService.dispatch')
-    def test_cache_hit_skips_llm_call(self, mock_dispatch, mock_hash, mock_get_path, mock_read, mock_write,
-                                      specialized_handler, base_context):
-        """On cache hit, the LLM is not called and the cached response is returned."""
-        mock_read.return_value = {"cached_hash": "cached description"}
+    def test_legacy_cache_hit_links_source_once(self, mock_dispatch, mock_get_path, mock_read, mock_write,
+                                                specialized_handler, base_context):
+        """An attached image identifies a legacy caption for later text-only turns."""
+        message = {"role": "user", "content": "look", "images": ["img_data"]}
+        mock_read.return_value = {hash_message_with_images(message): "cached description"}
         base_context.config = {"saveVisionResponsesToDiscussionId": True}
-        base_context.messages = [{"role": "user", "content": "look", "images": ["img_data"]}]
-
-        result = specialized_handler.handle_image_processor_node(base_context)
-
-        assert result == "cached description"
-        mock_dispatch.assert_not_called()
+        text_only = {"role": "user", "content": "look"}
+        base_context.messages = [text_only]
+        assert "cached description" not in specialized_handler.handle_image_processor_node(base_context)
         mock_write.assert_not_called()
 
+        base_context.messages = [message]
+        assert specialized_handler.handle_image_processor_node(base_context) == "cached description"
+        saved = mock_write.call_args.args[1]
+        assert_linked_caption(saved, message, "cached description")
+        mock_read.return_value = saved.copy()
+        assert specialized_handler.handle_image_processor_node(base_context) == "cached description"
+        base_context.messages = [text_only]
+        assert specialized_handler.handle_image_processor_node(base_context) == "cached description"
+
+        mock_dispatch.assert_not_called()
+        mock_write.assert_called_once()
+
     @patch('Middleware.workflows.handlers.impl.specialized_node_handler.write_vision_responses')
     @patch('Middleware.workflows.handlers.impl.specialized_node_handler.read_vision_responses')
     @patch('Middleware.workflows.handlers.impl.specialized_node_handler.get_discussion_vision_responses_file_path',
            return_value='/mock/disc_vision_responses.json')
-    @patch('Middleware.workflows.handlers.impl.specialized_node_handler.hash_message_with_images')
     @patch('Middleware.workflows.handlers.impl.specialized_node_handler.LLMDispatchService.dispatch',
            return_value="new desc")
-    def test_partial_cache_hit_calls_llm_only_for_uncached(self, mock_dispatch, mock_hash, mock_get_path,
+    def test_partial_cache_hit_calls_llm_only_for_uncached(self, mock_dispatch, mock_get_path,
                                                             mock_read, mock_write,
                                                             specialized_handler, base_context):
         """With partial cache hit, LLM is only called for uncached messages."""
-        mock_hash.side_effect = ["hash_cached", "hash_new"]
-        mock_read.return_value = {"hash_cached": "old cached desc"}
         base_context.config = {"saveVisionResponsesToDiscussionId": True}
         base_context.messages = [
             {"role": "user", "content": "first", "images": ["img1"]},
             {"role": "user", "content": "second", "images": ["img2"]},
         ]
+        mock_read.return_value = {hash_message_with_images(base_context.messages[0]): "old cached desc"}
 
         result = specialized_handler.handle_image_processor_node(base_context)
 
@@ -739,8 +823,8 @@ class TestHandleImageProcessorNodeWithCaching:
         mock_dispatch.assert_called_once()
         mock_write.assert_called_once()
         written_data = mock_write.call_args[0][1]
-        assert "hash_cached" in written_data
-        assert "hash_new" in written_data
+        assert_linked_caption(written_data, base_context.messages[0], "old cached desc")
+        assert_linked_caption(written_data, base_context.messages[1], "new desc")
 
     @patch('Middleware.workflows.handlers.impl.specialized_node_handler.write_vision_responses')
     @patch('Middleware.workflows.handlers.impl.specialized_node_handler.read_vision_responses', return_value={})
@@ -749,7 +833,7 @@ class TestHandleImageProcessorNodeWithCaching:
     @patch('Middleware.workflows.handlers.impl.specialized_node_handler.LLMDispatchService.dispatch')
     def test_only_last_20_messages_scanned(self, mock_dispatch, mock_get_path, mock_read, mock_write,
                                            specialized_handler, base_context):
-        """Only the last 20 messages are scanned for images."""
+        """Unseen images outside the last 20 messages do not trigger generation."""
         messages = [{"role": "user", "content": f"msg{i}"} for i in range(25)]
         messages[3]["images"] = ["old_img"]
         base_context.config = {"saveVisionResponsesToDiscussionId": True}
@@ -824,7 +908,7 @@ class TestHandleImageProcessorNodeWithCaching:
            return_value="recent desc")
     def test_custom_vision_scan_message_limit(self, mock_dispatch, mock_get_path, mock_read, mock_write,
                                               specialized_handler, base_context):
-        """A custom visionScanMessageLimit restricts the image scan window."""
+        """A custom visionScanMessageLimit restricts new vision calls."""
         messages = [{"role": "user", "content": f"msg{i}"} for i in range(4)]
         messages[1]["images"] = ["old_img"]
         messages[3]["images"] = ["new_img"]
@@ -866,7 +950,7 @@ class TestHandleImageProcessorNodeWithCaching:
            side_effect=["desc_img1", "desc_img2"])
     def test_multiple_images_in_one_message_aggregated(self, mock_dispatch, mock_get_path, mock_read, mock_write,
                                                        specialized_handler, base_context):
-        """Multiple images in a single message are processed individually and stored as one cache entry."""
+        """Multiple images in one message share a single stored description."""
         base_context.config = {"saveVisionResponsesToDiscussionId": True}
         base_context.messages = [
             {"role": "user", "content": "two pics", "images": ["imgA", "imgB"]}
@@ -878,19 +962,16 @@ class TestHandleImageProcessorNodeWithCaching:
         assert mock_dispatch.call_count == 2
         mock_write.assert_called_once()
         written_data = mock_write.call_args[0][1]
-        assert len(written_data) == 1
-        cached_value = list(written_data.values())[0]
-        assert cached_value == "desc_img1\n-------------\ndesc_img2"
+        assert len(written_data) == 2
+        assert_linked_caption(written_data, base_context.messages[0], result)
 
     @patch('Middleware.workflows.handlers.impl.specialized_node_handler.write_vision_responses')
     @patch('Middleware.workflows.handlers.impl.specialized_node_handler.read_vision_responses')
     @patch('Middleware.workflows.handlers.impl.specialized_node_handler.get_discussion_vision_responses_file_path',
            return_value='/mock/disc_vision_responses.json')
-    @patch('Middleware.workflows.handlers.impl.specialized_node_handler.hash_message_with_images',
-           return_value="new_hash")
     @patch('Middleware.workflows.handlers.impl.specialized_node_handler.LLMDispatchService.dispatch',
            return_value="new desc")
-    def test_cache_write_preserves_old_entries(self, mock_dispatch, mock_hash, mock_get_path,
+    def test_cache_write_preserves_old_entries(self, mock_dispatch, mock_get_path,
                                                mock_read, mock_write, specialized_handler, base_context):
         """Writing new cache entries does not remove existing entries."""
         mock_read.return_value = {"old_hash": "old description"}
@@ -903,8 +984,7 @@ class TestHandleImageProcessorNodeWithCaching:
         written_data = mock_write.call_args[0][1]
         assert "old_hash" in written_data
         assert written_data["old_hash"] == "old description"
-        assert "new_hash" in written_data
-        assert written_data["new_hash"] == "new desc"
+        assert_linked_caption(written_data, base_context.messages[0], "new desc")
 
 
 class TestHandleStaticResponse:

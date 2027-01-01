@@ -2,13 +2,13 @@
   "VisionModel": "Vision-Endpoint",
   "VisionPreset": "Vision-Endpoint",
   "VisionRespondTokenSize": 6000,
-  "MinMessagesToSendVisionLLM": 10,
+  "MinMessagesToSendVisionLLM": 0,
   "MaxTokensToSendVisionLLM": 8000,
   "RespondingModel": "Fast-Endpoint",
   "RespondingPreset": "Fast-Endpoint",
   "RespondingResponseTokenSize": 8000,
-  "MinMessagesToSendRespondingLLM": 10,
-  "MaxTokensToSendRespondingLLM": 15000,
+  "MinMessagesToSendRespondingLLM": 0,
+  "MaxTokensToSendRespondingLLM": 28000,
   "nodes": [
     {
       "displayOnlyComment": "Meant for your small and fast general llm. Separate vision node works well with discussion id to avoid re-processing images",

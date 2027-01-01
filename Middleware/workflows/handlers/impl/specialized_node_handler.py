@@ -1,20 +1,28 @@
-# /Middleware/workflows/handlers/impl/specialized_node_handler.py
+# Middleware/workflows/handlers/impl/specialized_node_handler.py
+"""Dispatch workflow nodes for file operations, image descriptions, and data processing."""
 
 import json
 import logging
 import re
+import threading
 from copy import deepcopy
 from dataclasses import replace as dc_replace
 from typing import Any, Union, List
+from weakref import WeakValueDictionary
 
 from Middleware.common import instance_global_variables
 from Middleware.exceptions.early_termination_exception import EarlyTerminationException
+from Middleware.models.conversation_message import DerivedContextMessage
+from Middleware.models.generated_text import CappedText
+from Middleware.services.cancellation_service import cancellation_service
 from Middleware.services.llm_dispatch_service import LLMDispatchService
 from Middleware.services.locking_service import LockingService
+from Middleware.services.vision_caption_selection_service import VisionCaptionSelection
 from Middleware.utilities.config_utils import get_discussion_vision_responses_file_path
 from Middleware.utilities.file_utils import load_custom_file, save_custom_file, read_vision_responses, \
     write_vision_responses
-from Middleware.utilities.hashing_utils import hash_message_with_images
+from Middleware.utilities.memory_lock_utils import get_memory_lock
+from Middleware.utilities.recovery_utils import report_degradation
 from Middleware.utilities.streaming_utils import stream_static_content
 from Middleware.workflows.handlers.base.base_workflow_node_handler import BaseHandler
 from Middleware.workflows.models.execution_context import ExecutionContext
@@ -22,6 +30,10 @@ from Middleware.workflows.models.execution_context import ExecutionContext
 from Middleware.utilities.sensitive_logging_utils import get_sensitive_logger
 
 logger = get_sensitive_logger(__name__)
+
+_caption_guard = threading.Lock()
+_live_caption_locks = WeakValueDictionary()
+_caption_locks = {}
 
 # Default template for the message injected into the conversation when an
 # ImageProcessor node runs with addAsUserMessage enabled.
@@ -423,7 +435,7 @@ class SpecializedNodeHandler(BaseHandler):
             context (ExecutionContext): The central object containing all runtime data for the node.
 
         Returns:
-            Any: The concatenated string or a generator for streaming.
+            Any: Joined text or a stream, retaining any input limit marker.
         """
         strings_template = context.config.get("strings", [])
         delimiter = context.config.get("delimiter", "")
@@ -443,6 +455,8 @@ class SpecializedNodeHandler(BaseHandler):
                 resolved_strings.append(str(item_template))
 
         concatenated_string = delimiter.join(resolved_strings)
+        if any(isinstance(item, CappedText) for item in resolved_strings):
+            concatenated_string = CappedText(concatenated_string)
 
         if context.stream:
             logger.debug("Returning concatenated string as a stream.")
@@ -606,19 +620,24 @@ class SpecializedNodeHandler(BaseHandler):
         LLM to generate a text description for each image. The combined descriptions are returned
         and can optionally be inserted back into the conversation history as a new user message.
 
-        When ``saveVisionResponsesToDiscussionId`` is ``true`` and a ``discussion_id`` is available,
-        vision responses are cached per-discussion so that identical image messages are not
-        re-processed. In this mode, ``addAsUserMessage`` injects a description message after each
-        image-bearing message instead of a single aggregated message near the end.
+        When ``saveVisionResponsesToDiscussionId`` is ``true`` and a nonblank ``discussion_id`` is available,
+        the node can reuse a saved description after the frontend removes an attachment.
+        In this mode, ``addAsUserMessage`` inserts descriptions after their source messages.
+        Set ``maintenanceFailurePolicy`` to ``optional`` to continue with available descriptions
+        when a vision request fails. Otherwise the failure propagates to the workflow.
 
         Args:
             context (ExecutionContext): The central object containing all runtime data for the node.
 
         Returns:
-            str: The combined text descriptions of all processed images, or a message indicating no images were found.
+            str: Combined descriptions, empty text when no caption is usable,
+                or a message indicating no images were found.
+
+        Raises:
+            EarlyTerminationException: If cancellation is detected before publishing descriptions.
         """
         save_setting = context.config.get("saveVisionResponsesToDiscussionId", False)
-        use_cache = (save_setting and context.discussion_id is not None)
+        use_cache = save_setting and bool((context.discussion_id or "").strip())
 
         logger.debug(
             "ImageProcessor cache decision: saveVisionResponsesToDiscussionId=%s, "
@@ -631,6 +650,48 @@ class SpecializedNodeHandler(BaseHandler):
         else:
             return self._handle_image_processor_legacy(context)
 
+    @staticmethod
+    def _describe_image(context: ExecutionContext, stripped_messages: list[dict], index: int, image: str) -> str:
+        """Request one caption without sending the other attachments.
+
+        Args:
+            context (ExecutionContext): Current image node.
+            stripped_messages (list[dict]): Conversation without images.
+            index (int): Source message position.
+            image (str): Attachment for this request.
+
+        Returns:
+            str: Available caption, or empty text for a missing or failed optional caption.
+
+        Raises:
+            EarlyTerminationException: The request was cancelled.
+            Exception: A required vision request failed.
+        """
+        messages = [dict(message) for message in stripped_messages]
+        messages[index]["images"] = [image]
+        image_context = dc_replace(context, messages=messages)
+        optional = context.config.get("maintenanceFailurePolicy") == "optional"
+        try:
+            response = LLMDispatchService.dispatch(
+                context=image_context,
+                llm_takes_images=True,
+                explicit_images=[image],
+            )
+        except EarlyTerminationException:
+            raise
+        except Exception:
+            if not optional:
+                raise
+            response = None
+
+        if cancellation_service.is_cancelled(context.request_id):
+            raise EarlyTerminationException("Image processing request cancelled")
+        if isinstance(response, str) and response.strip():
+            return response
+        if optional:
+            report_degradation("Vision captions", "Continuing without a description. Check the vision endpoint.")
+        return ""
+
     def _handle_image_processor_legacy(self, context: ExecutionContext) -> str:
         """Original (uncached) image processing path.
 
@@ -641,8 +702,11 @@ class SpecializedNodeHandler(BaseHandler):
             context (ExecutionContext): The central object containing all runtime data for the node.
 
         Returns:
-            str: The combined text descriptions of all processed images, or a message
-                indicating no images were found.
+            str: Combined descriptions, empty text when no caption is usable,
+                or a message indicating no images were found.
+
+        Raises:
+            EarlyTerminationException: If cancellation is detected before injecting descriptions.
         """
         image_tasks = []
         for i, msg in enumerate(context.messages):
@@ -662,80 +726,125 @@ class SpecializedNodeHandler(BaseHandler):
             m.pop("images", None)
 
         llm_responses = []
+        by_source = {}
         for msg_idx, single_image in image_tasks:
-            per_image_messages = [dict(m) for m in stripped_messages]
-            per_image_messages[msg_idx]["images"] = [single_image]
-            temp_context = dc_replace(context, messages=per_image_messages)
+            response = self._describe_image(context, stripped_messages, msg_idx, single_image)
+            if response:
+                llm_responses.append(response)
+                by_source.setdefault(msg_idx, []).append(response)
 
-            response = LLMDispatchService.dispatch(
-                context=temp_context,
-                llm_takes_images=True,
-                explicit_images=[single_image],
-            )
-            llm_responses.append(response)
+        if cancellation_service.is_cancelled(context.request_id):
+            raise EarlyTerminationException("Image processing request cancelled")
+        image_descriptions = "\n-------------\n".join(llm_responses)
 
-        image_descriptions = "\n-------------\n".join(filter(None, llm_responses))
-
-        if context.config.get("addAsUserMessage", False):
+        if image_descriptions and context.config.get("addAsUserMessage", False):
             message_template = context.config.get("message", _DEFAULT_VISION_MESSAGE_TEMPLATE)
 
-            final_message = self.workflow_variable_service.apply_variables(message_template, context)
-            final_message = final_message.replace("[IMAGE_BLOCK]", image_descriptions)
+            template = self.workflow_variable_service.apply_variables(message_template, context)
+            final_message = template.replace("[IMAGE_BLOCK]", image_descriptions)
 
             insert_index = len(context.messages) - 1 if len(context.messages) > 1 else len(context.messages)
-            context.messages.insert(insert_index, {"role": "user", "content": final_message})
+            derived = DerivedContextMessage(role="user", content=final_message)
+            # Keep legacy combined text intact. XML selects descriptions with their source.
+            derived.descriptions = {
+                idx + int(idx >= insert_index) - insert_index: template.replace(
+                    "[IMAGE_BLOCK]", "\n-------------\n".join(descriptions))
+                for idx, descriptions in by_source.items()
+            }
+            context.messages.insert(insert_index, derived)
 
         return image_descriptions
 
     def _handle_image_processor_cached(self, context: ExecutionContext) -> str:
-        """Cached image processing path using per-discussion vision response files.
-
-        Checks a per-discussion cache keyed by message hash before calling the
-        vision LLM, avoiding redundant processing of previously seen images.
+        """Recover visible captions and request descriptions for recent uncached images.
 
         Args:
             context (ExecutionContext): The central object containing all runtime data for the node.
 
         Returns:
-            str: The combined text descriptions of all processed images, or a message
-                indicating no images were found.
+            str: Combined descriptions, empty text when none qualify for return,
+                or a message indicating no images were found.
+
+        Raises:
+            EarlyTerminationException: If cancellation is detected before saving or injecting descriptions.
         """
         logger.debug(f"_handle_image_processor_cached: api_key={'[present]' if context.api_key else '[None]'}")
-        cache_path = get_discussion_vision_responses_file_path(context.discussion_id, api_key_hash=context.api_key_hash)
-        logger.debug("Vision cache path: %s", cache_path)
-        cache = read_vision_responses(cache_path, encryption_key=context.encryption_key)
-        cache_updated = False
-
         messages = context.messages
         scan_limit = context.config.get("visionScanMessageLimit", 20)
         scan_start = max(0, len(messages) - scan_limit)
-        scanned_messages = messages[scan_start:]
 
-        image_messages = []
-        for offset, msg in enumerate(scanned_messages):
-            if msg.get("images"):
-                image_messages.append((scan_start + offset, msg))
+        def read_cache() -> dict[str, str]:
+            """Read only a usable snapshot from the selected cache.
 
-        if not image_messages:
-            logger.debug("No images found in conversation (cached path).")
+            Returns:
+                dict[str, str]: Caption and reference map, empty for a new cache.
+
+            Raises:
+                OSError: The file could not be read.
+                ValueError: The contents could not be decoded or had an unexpected shape.
+            """
+            snapshot = read_vision_responses(cache_path, encryption_key=context.encryption_key)
+            if not isinstance(snapshot, dict) or not all(isinstance(text, str) for text in snapshot.values()):
+                raise ValueError("Unexpected vision cache format")
+            return snapshot
+
+        try:
+            cache_path = get_discussion_vision_responses_file_path(
+                context.discussion_id, api_key_hash=context.api_key_hash)
+            cache = read_cache()
+        except (OSError, ValueError, RecursionError):
+            logger.error("Cannot read the vision cache. Check the file and key. Skipping cache updates this turn.")
+            cache_path = None
+            cache = {}
+        if not cache and not any(message.get("images") for message in messages[scan_start:]):
             return "There were no images attached to the message"
+        saved = cache
+        cache = saved.copy()
+        selection = VisionCaptionSelection(messages, cache)
 
-        # Built lazily on the first cache miss: one clean messages list with all
-        # images stripped. Each per-image dispatch then shallow-copies that list and
-        # injects only its own image, mirroring the legacy path and avoiding the
-        # O(n_messages * n_images) deep copy of the whole context (which also copied
-        # every base64 image and the llm_handler's requests.Session). An all-hit run
-        # copies nothing.
+        def save_cache() -> None:
+            """Retire replaced links even when a required caption could not be generated.
+
+            Raises:
+                EarlyTerminationException: The request was cancelled before publication.
+            """
+            selection.update_references(cache)
+            if cancellation_service.is_cancelled(context.request_id):
+                raise EarlyTerminationException("Image processing request cancelled")
+            if cache_path and cache != saved:
+                with _caption_guard:
+                    lock = get_memory_lock(context.discussion_id, context.api_key_hash, _live_caption_locks,
+                                           _caption_locks, 500)
+                try:
+                    with lock:
+                        current = read_cache()
+                        # A later request may already have replaced this source or another one.
+                        updated = current.copy()
+                        for key in saved.keys() | cache.keys():
+                            if current.get(key) != saved.get(key):
+                                continue
+                            if key in cache:
+                                updated[key] = cache[key]
+                            else:
+                                updated.pop(key, None)
+                        if cancellation_service.is_cancelled(context.request_id):
+                            raise EarlyTerminationException("Image processing request cancelled")
+                        if updated != current:
+                            write_vision_responses(cache_path, updated, encryption_key=context.encryption_key)
+                except (OSError, ValueError, RecursionError):
+                    report_degradation("Vision captions", "Cannot update saved descriptions. Check the vision cache.")
+
+        # Delay copying history until a provider call needs an isolated image.
         stripped_messages = None
 
-        per_message_descriptions = {}
-        for orig_idx, msg in image_messages:
-            msg_hash = hash_message_with_images(msg)
-
-            if msg_hash in cache:
+        per_message_descriptions = selection.restored
+        for orig_idx, msg_hash in selection.image_keys.items():
+            msg = messages[orig_idx]
+            cached = cache.get(msg_hash)
+            if isinstance(cached, str) and cached.strip():
                 logger.debug("Vision cache hit for message at index %d", orig_idx)
-                per_message_descriptions[orig_idx] = cache[msg_hash]
-            else:
+                per_message_descriptions[orig_idx] = cached
+            elif orig_idx >= scan_start:
                 logger.debug("Vision cache miss for message at index %d, calling LLM", orig_idx)
                 if stripped_messages is None:
                     stripped_messages = deepcopy(context.messages)
@@ -744,25 +853,29 @@ class SpecializedNodeHandler(BaseHandler):
 
                 llm_responses = []
                 for single_image in msg["images"]:
-                    per_image_messages = [dict(m) for m in stripped_messages]
-                    per_image_messages[orig_idx]["images"] = [single_image]
-                    temp_context = dc_replace(context, messages=per_image_messages)
+                    try:
+                        response = self._describe_image(context, stripped_messages, orig_idx, single_image)
+                    except EarlyTerminationException:
+                        raise
+                    except Exception:
+                        save_cache()
+                        raise
+                    if response:
+                        llm_responses.append(response)
 
-                    response = LLMDispatchService.dispatch(
-                        context=temp_context,
-                        llm_takes_images=True,
-                        explicit_images=[single_image],
-                    )
-                    llm_responses.append(response)
-
-                description = "\n-------------\n".join(filter(None, llm_responses))
+                if not llm_responses:
+                    continue
+                description = "\n-------------\n".join(llm_responses)
                 per_message_descriptions[orig_idx] = description
-                cache[msg_hash] = description
-                cache_updated = True
+                # Partial captions remain useful this turn but must not prevent a later retry.
+                if len(llm_responses) == len(msg["images"]) and not any(
+                        isinstance(text, CappedText) for text in llm_responses):
+                    cache[msg_hash] = description
 
-        if cache_updated:
-            logger.info("Writing vision cache (%d entries) to: %s", len(cache), cache_path)
-            write_vision_responses(cache_path, cache, encryption_key=context.encryption_key)
+        save_cache()
+
+        if not per_message_descriptions and not any(index >= scan_start for index in selection.image_keys):
+            return "There were no images attached to the message"
 
         if context.config.get("addAsUserMessage", False):
             message_template = context.config.get("message", _DEFAULT_VISION_MESSAGE_TEMPLATE)
@@ -772,7 +885,7 @@ class SpecializedNodeHandler(BaseHandler):
                 desc = per_message_descriptions[orig_idx]
                 final_message = self.workflow_variable_service.apply_variables(message_template, context)
                 final_message = final_message.replace("[IMAGE_BLOCK]", desc)
-                context.messages.insert(orig_idx + 1, {"role": "user", "content": final_message})
+                context.messages.insert(orig_idx + 1, DerivedContextMessage(role="user", content=final_message))
 
             all_descriptions = [
                 per_message_descriptions[idx]

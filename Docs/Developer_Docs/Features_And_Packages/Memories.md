@@ -46,35 +46,37 @@ be strategically placed within workflows.
   `config_utils.py` and the I/O functions in `file_utils.py` accept optional `api_key_hash` and `encryption_key`
   parameters respectively to support this:
 
-    All four artefacts for a given `discussionId` live in a single folder returned by
+    New files for a given `discussionId` normally share a folder returned by
     `config_utils.get_discussion_folder_path(discussion_id, api_key_hash=...)`. Resolution order for that folder is CLI
     `--DiscussionDirectory` > `discussionDirectory` user config > `{get_root_public_directory()}/DiscussionIds/`. The
-    public root resolves to `--PublicDirectory` when set, otherwise `{project_root}/Public/`. Discussion data lives as
-    a sibling of `Configs/` under `Public/`, never inside `Configs/`. For backwards compatibility, if a discussion's
-    folder already exists at the pre-refactor default (`{project_root}/Public/DiscussionIds/`), that legacy folder is
-    used in place for the lifespan of that discussion and no automatic migration is performed. The vector database
-    followed a separate legacy naming convention (`{project_root}/Public/{discussion_id}_vector_memory.db`) that is
-    also checked and stuck with when present.
+    public root resolves to `--PublicDirectory` when set, otherwise `{project_root}/Public/`. If the selected
+    folder is absent, Wilmer can reuse an existing folder with the same key scope under
+    `{project_root}/Public/DiscussionIds/`. For unkeyed discussions, an existing flat
+    `{discussion_id}_{file_name}.json` beside that discussion folder takes precedence when the nested
+    file is missing. Wilmer uses these legacy files in place. For vector databases,
+    `vector_db_utils` prefers the discussion's `vector_memory.db`. Only when that file is absent and
+    `api_key_hash is None` does it check for an existing `Public/{discussion_id}_vector_memory.db`
+    under the project root, then the working directory. If storage access prevents the database
+    lookup from establishing which file to use, the connection is unavailable for that attempt.
 
     Operator-authored workflow state should use `{Discussion_Directory}` as its base path. The variable delegates to
     the same `get_discussion_folder_path()` call, including the request's API-key scope, and fails closed when no
     discussion ID exists. A path built from only `{Discussion_Id}` does not inherit the API-key scope.
 
     1. **Memory File (`memories.json`)**: Stores discrete, summarized chunks of the conversation for file-based
-       memory. Each chunk is saved with a hash of the last message it's based on, creating a traceable, append-only
-       ledger.
+       memory. Each chunk carries a hash of its last source message. Condensation can replace older chunks.
     2. **Chat Summary File (`chat_summary.json`)**: Stores a single, continuously updated "rolling summary" of the
        entire conversation. It's linked via a hash to the last memory chunk from the memory file that it incorporated.
     3. **Vector Memory Database (`vector_memory.db`)**: A **discussion-specific SQLite database** created on-demand
        for each `discussionId` and co-located with the other discussion files inside the discussion folder. Note:
        SQLite databases are **not** encrypted by the per-user encryption feature. It uses the FTS5 extension for
        weighted, full-text search across two main tables:
-        * **`memories` table**: Stores the ground-truth data. For vector memories, the `memory_text` column holds the
-          **LLM-generated summary**, not the raw conversation chunk. It also stores the full `metadata_json`.
+        * **`memories` table**: Stores the generated summary in `memory_text` and structured fields in
+          `metadata_json`. A model can include sensitive details in either.
         * **`memories_fts` table**: A virtual table that indexes the metadata for fast searching. The indexed columns
           are `title`, `summary`, `entities`, `key_phrases`, and the original `memory_text`. Search relevance is
           determined by the **`bm25`** ranking function. When `vectorMemoryIndexTopics` is enabled in the discussion
-          settings, `add_memory_to_vector_db(..., index_topics=True)` folds the metadata's `topics` list into the
+          settings, `store_vector_chunk(..., index_topics=True)` folds the metadata's `topics` list into the
           `key_phrases` column at write time (no schema change; the stored `metadata_json` is untouched). Off by
           default, preserving the historical index contents exactly.
         * **`memory_embeddings` table**: An optional, purely additive store of float32 embedding vectors keyed by
@@ -88,14 +90,11 @@ be strategically placed within workflows.
           prefixes each result with its `date_added` date so the consuming LLM can arbitrate stale facts. All three
           default to off to preserve historical ranking for existing configurations.
     4. **Vector Memory Tracker (`vector_memory_hash_log` table)**: Located inside `vector_memory.db`, this table
-       stores the hash of the last message processed for vector memory creation. This crucial feature prevents the
-       system from re-processing the same conversation history on subsequent runs.
-    5. **State Document (`state_document.md`)**: An optional, continuously updated markdown document holding the
-       current ground-truth state of the conversation's subject matter (a user profile, roleplay world state, etc.).
-       Unlike the other artefacts it is stored as plain markdown so users can hand-edit it. It is written by the
-       vector memory pipeline (see Section 6) and read by the `GetCurrentStateDocument` node. When per-user
-       encryption is active it is encrypted at rest via the shared `file_utils` helpers; the previous version is
-       kept as `state_document.md.bak` after every automatic update. The path resolves via
+       records progress by source message hash. The next pass checks up to ten recent bookmarks, newest first.
+       If none still matches, it considers all eligible messages again.
+    5. **State Document (`state_document.md`)**: An optional Markdown snapshot read by
+       `GetCurrentStateDocument`. The vector pipeline can replace this file automatically
+       (Experimental, see Section 6). The path resolves via
        `config_utils.get_discussion_state_document_file_path(discussion_id, api_key_hash=...)`.
 
 -----
@@ -123,14 +122,65 @@ These nodes perform the "heavy lifting" of creating and saving memories. They ar
             * **A) Workflow-Based Generation (Recommended)**: If the config specifies a `fileMemoryWorkflowName` or
               `vectorMemoryWorkflowName`, the tool executes that sub-workflow.
                 * **File-Based Workflow**: Passes the raw text chunk, recent memories, full memories, and the current
-                  chat summary as `scoped_inputs`. The workflow's final output **must be a single summarized text block
-                  **.
+                  chat summary as `scoped_inputs`. Return a single nonblank summary for each chunk.
                 * **Vector-Based Workflow**: Passes only the raw text chunk as a `scoped_input`. The workflow's final
                   output **must be a JSON string representing a single object or an array of objects**.
-            * **B) Direct LLM Call (Legacy)**: If a workflow name is not provided, the system falls back to a direct LLM
-              call using prompts defined in the config.
-        5. On the vector path, after a chunk's memories are stored and its hash logged, the optional state document
-           update runs (see Section 6).
+            * **B) Direct LLM Call**: With no workflow name, file memory uses the configured prompts.
+              Vector memory uses a built-in extraction prompt.
+        5. After a vector chunk's bookmark commits, optional embedding and state document updates can run.
+
+#### Generated memory checks
+
+`memory_source_utils` compares automatic file and vector proposals against the selected chunk
+and the available conversation. It also checks rolling summaries, condensation and state updates
+against conversation text. The comparison runs in memory before publication. It recognizes
+plain text, common speaker labels and JSON message lists, normalizing whitespace and escaped
+braces. Checks include JSON lists after a heading and sequences split across vector titles.
+A single line must match a whole generated field. A complete sequence of turns can also
+match within a longer result. Partial quotations, paraphrases and other formats can still contain
+private details. The comparison does not change explicit file saves or rewrite existing data.
+
+Treat file and vector bookmarks and `ConversationChunkProcessor` cursors as opaque strings.
+They can include a context hash to distinguish repeated boundaries. Wilmer still reads plain
+hashes, but identical turns can make old progress ambiguous. Older versions cannot match the
+added context after a downgrade.
+
+#### Vector progress
+
+`generate_and_store_vector_memories()` processes chunks in order. Return exactly `[]` for a review
+with no new facts. Surrounding whitespace or one complete JSON code block is allowed.
+Empty tool results without a call ID or an image stay in prompt history but do not count toward
+automatic memory chunks. An empty array writes no bookmark of its own. A later
+chunk can still succeed and advance the bookmark past it. A trailing no-change chunk may be reviewed again.
+
+A blank or capped reply, a parse failure or a chunk with no stored record stops the pass at that chunk.
+For a nonempty batch, entries need `title`, `summary`, `entities` and `key_phrases` and a nonblank
+summary string. The writer skips unusable entries. New automatic records keep only these four
+fields plus `topics` when `vectorMemoryIndexTopics` is enabled. The title must be text. Search terms
+can be strings or lists of strings. Nested objects are discarded. A detected source echo in the
+retained fields leaves the entire chunk pending. With at least one accepted entry,
+`vector_db_utils.store_vector_chunk()` commits the accepted facts, their full-text index entries
+and the bookmark in one SQLite transaction. A failed insert rolls back that chunk and stops the
+pass. Earlier committed chunks remain searchable. If the progress history cannot be read,
+generation defers instead of treating the database as new.
+
+#### Rolling chat summary
+
+`chatSummarySummarizer` uses `[CHAT_SUMMARY]` and `[LATEST_MEMORIES]` in the prompt templates.
+The node inserts saved text literally. Braces and placeholder names in that text are data.
+The summary text and bookmark come from one read. Each accepted batch advances to its last
+source hash. With neither placeholder, pending memories trigger one call using the configured
+prompts. The node does not insert memory text automatically. An accepted result advances the
+bookmark to the last pending memory.
+Before saving, it checks the previous summary under a process-local lock. A competing save
+discards the stale draft and stops the batch loop. Generation runs outside this lock.
+
+On `OSError`, `InvalidLlmResponseError`, blank or capped output or a recognized source copy,
+the node stops and returns the last available summary. A missing summary yields
+`There is not yet a summary file`. An initial summary read error yields empty text.
+If the summary cannot be read again before saving, the node returns the last accepted summary.
+A separate `WriteCurrentSummaryToFileAndReturnIt` advances to the latest memory,
+so chaining that writer could skip unfinished batches.
 
 #### **Memory Retrieval (Read)**
 
@@ -167,11 +217,15 @@ These nodes perform fast, inexpensive "read" operations and are powered by **`Me
       after the base results, because a memory reachable only through a bridge entity would otherwise be outranked by
       direct matches. No embeddings are involved; the pass degrades to a no-op when nothing new is harvested or found.
 
-* **`FullChatSummary`**: Retrieves the holistic, rolling summary of the conversation from `<id>_chat_summary.json`.
+* **`FullChatSummary`**: Retrieves the holistic, rolling summary of the conversation from `chat_summary.json` or its legacy flat file.
 
 * **`GetCurrentStateDocument`**: Retrieves the full text of the discussion's state document via
   `MemoryService.get_current_state_document`. A pure read with no update logic; returns
   `"No state document has been created yet"` when the file is missing, empty, or no `discussionId` is active.
+
+On a storage `OSError`, `GetCurrentStateDocument`, `GetCurrentSummaryFromFile` and
+`GetCurrentMemoryFromFile` report the access problem on the console and return empty text.
+Their usual missing-data messages still apply when no data exists.
 
 -----
 
@@ -246,14 +300,17 @@ for conversations with fewer than 3 messages). From that point on, standard mode
 
 #### Consolidation Mode (Memory File Does Not Exist)
 
-Only the token threshold applies. The message count threshold is disabled. This mode activates only when the memory file
-has been deleted from disk; for example, when a user wants to regenerate memories with a larger chunk size to produce
-fewer, larger chunks.
+Only the token threshold applies on a check that starts without a memory file. This includes a first
+check for a new discussion.
 
 ### Implementation Details
 
-The triggering logic lives in `SlowButQualityRAGTool.handle_discussion_id_flow()`, within the file-based memory path
-(the `else` branch after the `use_vector_memory_from_config` check).
+`SlowButQualityRAGTool.handle_discussion_id_flow()` acquires the process-local lock for the discussion
+and API key namespace before checking the file. It holds the lock through generation, saving and
+condensation. A waiting request therefore checks the latest saved bookmarks. If the wait exceeds
+`condensationLockTimeoutSeconds` (default 600 seconds), it skips this check. Zero or a negative value
+allows an indefinite wait. Invalid values and waits above the platform limit use the default.
+Direct calls to `condense_memories()` skip a busy lock without waiting.
 
 1. **File existence check**: Before reading, the system checks `os.path.exists(filepath)` to determine whether the
    memory file exists on disk. This check must happen before `read_chunks_with_hashes()`, which creates the file as an
@@ -261,12 +318,34 @@ The triggering logic lives in `SlowButQualityRAGTool.handle_discussion_id_flow()
 2. **New message detection**: The method uses hash-based tracking (`find_last_matching_hash_message`) to identify
    messages that have been added since the last memory generation run. Only unprocessed messages are considered. If the
    file has no chunks (new chat or freshly created file), all messages minus the lookback are treated as new.
+   A zero lookback includes the latest message.
 3. **Token estimation**: The content of all new messages is joined and passed through `rough_estimate_token_length()` to
    get an approximate token count. This function intentionally overestimates by using the higher of a word-based estimate
    (1.35 tokens/word) and a character-based estimate (3.5 chars/token), then applying a `safety_margin` multiplier
    (default 1.10). See `text_utils.py` for details.
 4. **Trigger evaluation**: The two boolean conditions are evaluated. `trigger_by_messages` is gated on `file_exists`
    (from step 1). Diagnostic logging reports the exact counts, thresholds, and which trigger(s) fired (or why none did).
+5. **Batch validation**: File memory generation requires one complete summary per chunk. A count
+   mismatch, a failed generation or a blank or capped reply leaves the batch pending when the source
+   is supplied again on a qualifying turn.
+   The tool skips bookmark updates, tracker seeding and condensation for that batch.
+
+For direct file prompts, rolling summaries and condensation, `fill_memory_prompt()` fills the
+bracketed placeholders in one pass and escapes braces in inserted data before workflow formatting.
+Direct file prompts and condensation also accept `[TextChunk]` inside workflow and user-wide variables.
+An `OSError` or `InvalidLlmResponseError` during a `QualityMemory` update defers that work and
+allows an independent responder to run. Cancellation still propagates. Memory extraction
+keeps the output-limit marker through joins of chunk summaries and direct variable substitutions.
+Custom code and Jinja filters can lose it.
+
+### Memory inside a ConversationChunkProcessor
+
+`ChunkProgress` tracks a synchronous child and its nested workflows. If memory generation must
+defer while the group is safe to repeat, the processor stops that child and leaves the group cursor
+unchanged. The next request needs the source messages again. Once a node with independent effects
+has started, the processor can advance despite a missed memory update. Put `QualityMemory`
+before those actions and keep extraction workflows free of side effects.
+See [chunk processing](../../User_Documentation/Setup/Workflow_Details/Nodes/ConversationChunkProcessor.md).
 
 ### File Creation Side-Effect
 
@@ -280,18 +359,17 @@ standard mode with both thresholds active.
 
 ## 5\. Memory Condensation
 
-Over long conversations, the file-based memory system can accumulate many individual memory chunks. Memory condensation
-is an optional feature that automatically consolidates older memories into fewer, denser summaries by sending a batch
-of memories to an LLM for re-summarization.
+**Experimental.** Condensation replaces older file-based memories with an LLM summary. Bugs or
+inaccurate summaries can lose details. Back up the memory file and condensation tracker before use.
 
 ### How It Works
 
 Condensation runs automatically after `process_new_memory_chunks()` writes new file-based memories, provided the
 feature is enabled in the discussion ID workflow configuration. The process:
 
-1. After new memories are written, `condense_memories()` is called on `SlowButQualityRAGTool`.
-2. The method reads all memories from `{discussion_id}_memories.json`.
-3. It reads the condensation tracker from `{discussion_id}_condensation_tracker.json` to find `lastCondensationHash`.
+1. The writer calls `_condense_memories_already_locked()` under the discussion lock.
+2. The method reads all memories from `memories.json`.
+3. It reads `condensation_tracker.json` to find `lastCondensationHash`.
 4. Memories after that hash are considered "new since last condensation" (or all memories if no tracker exists).
 5. If `count(new_memories) >= memoriesBeforeCondensation + memoryCondensationBuffer`, the oldest
    `memoriesBeforeCondensation` memories from the new batch are condensed.
@@ -319,7 +397,7 @@ These fields are added to the `_DiscussionId-MemoryFile-Workflow-Settings.json` 
 
 ### Tracking Mechanism
 
-State is tracked in a separate file (`{discussion_id}_condensation_tracker.json`) containing
+State is tracked in a separate file (`condensation_tracker.json`) containing
 `{"lastCondensationHash": "..."}`. This file is kept separate from the memory file to preserve the existing
 `[{text_block, hash}]` schema. The relevant utility functions are:
 
@@ -333,51 +411,54 @@ State is tracked in a separate file (`{discussion_id}_condensation_tracker.json`
 * **Stale tracker hash**: If the hash from the tracker is not found in the memory file, all memories are treated as new
   and a warning is logged. This can happen if the memory file was manually edited or regenerated.
 * **Not enough memories**: If `new_count < N + X`, condensation is skipped silently.
-* **Empty LLM response**: Condensation is aborted, original memories are preserved, and an error is logged.
-* **Chat summary hash invalidation**: If condensation removes a hash that the chat summary tracker referenced, the
-  summary system gracefully handles this by returning -1 from `find_last_matching_hash_message`, which triggers
-  re-summarization from the beginning.
+* **Blank or capped generation**: The handler skips replacement and retains the original entries.
+* **Missing chat summary hash**: When `find_how_many_new_memories_since_last_summary()` returns
+  `-1`, the summary node considers all available memory chunks again.
 * **Vector memory path**: Condensation only applies to file-based memories, not vector memories.
 
 ### Implementation Location
 
-The condensation logic is entirely within `SlowButQualityRAGTool.condense_memories()`. It is called from
-`handle_discussion_id_flow()` immediately after `process_new_memory_chunks()` in the file-based memory path.
+Both the file writer and `SlowButQualityRAGTool.condense_memories()` use `_condense_memories_locked()`.
 
 -----
 
 ## 6\. The State Document
 
-The state document is an optional "current state" layer maintained by the vector memory write path. Where the
-memory files and vector database are historical records, the state document is a mutable snapshot of what is true
-now, kept coherent by an LLM merge step.
+**Experimental automatic replacement.** Bugs or inaccurate merges can overwrite hand edits.
+Keep independent copies before enabling this feature. An API key selects a separate discussion
+directory. State document writes are encrypted only with both the key and `encryptUsingApiKey: true`.
+Retain the exact key and profile for encrypted files.
 
 ### Update Flow
 
-The logic lives in `SlowButQualityRAGTool._update_state_document()`, called from
-`generate_and_store_vector_memories()` once per chunk, **after** the chunk's memories are stored and its hash is
-logged. The ordering is deliberate: a failed document update must not cause the chunk to be re-extracted (and its
-facts duplicated in the vector DB) on the next pass. The update is best-effort: every failure is caught, logged,
-and swallowed.
+After a chunk commits, `SlowButQualityRAGTool._merge_stored_facts()` supplies pending and new facts
+to `_update_state_document()`. A failed merge leaves the vector bookmark in place. Even on handled
+cancellation during embedding or merging, Wilmer tries to keep the latest 32 missed memory IDs
+in `pending_state_facts` in the same database. A scope hash groups them by discussion, profile
+and merge workflow. The next scheduled merge reads their summaries in
+order before the new facts. After saving, Wilmer clears only the pending IDs supplied to that merge.
+The file and SQLite updates are separate. Concurrent merges, interruptions or storage failures
+can cause omissions or repeats.
 
 1. The current document is read via `file_utils.read_plain_text_file()` (empty string if missing).
 2. The sub-workflow named by `stateDocumentWorkflowName` runs with two `scoped_inputs`:
-    * `{agent1Input}`: The chunk's newly stored memory summaries, formatted as a bullet list.
+    * `{agent1Input}`: Pending and new summaries, formatted as a bullet list.
     * `{agent2Input}`: The current state document text.
 3. The workflow's final output replaces the document, subject to the safety guards below.
 4. The write goes through `file_utils.write_plain_text_file()`: atomic (temp file + rename), with the previous
-   version copied to `state_document.md.bak` first. If the backup copy fails, the write is aborted.
+   version copied to `state_document.md.bak` first if the document exists. If the backup copy fails, the write is aborted.
 
 ### Safety Guards
 
 Because an LLM performs the merge, the save path defends the existing document:
 
-* **Empty output**: Rejected outright; the existing document is kept.
+* **Blank or capped output and detected source copies**: The writer keeps the existing document.
 * **Shrink guard**: If the output is smaller than `stateDocumentMinRetentionRatio` (default `0.5`) times the
   current document's length, it is rejected. The guard only activates once the document exceeds
   `STATE_DOCUMENT_SHRINK_GUARD_FLOOR_CHARS` (500), so small early documents can settle freely. A ratio of `0`
   disables the guard.
-* **Backup**: `state_document.md.bak` always holds the pre-update version, providing a one-step manual undo.
+* **Backup**: The initial write creates no backup. Each replacement reuses one `state_document.md.bak`
+  containing the previous bytes, which may still be plaintext after enabling encryption.
 
 ### Configuration Fields
 
@@ -391,15 +472,14 @@ These fields live in the discussion ID workflow settings file, alongside the vec
 
 ### Design Notes
 
-* The document's structure is defined entirely by the merge workflow's prompts (see
-  `Public/Configs/Workflows/_example_assistant_with_vector_memory/State_Document_Workflow.json` for the reference
-  implementation). The engine ships the mechanism; the schema is user configuration.
+* The merge workflow's prompts define the document's sections. A project workflow might track current
+  milestones, dependencies and open questions.
 * The feature is incremental-only: enabling it on an existing discussion does **not** trigger any reprocessing of
   historical memories. The document builds from the next conversation exchange onward, and users can seed it by
-  hand-writing the markdown file.
-* The example's `personaDir/user-persona.txt` and `assistant-persona.txt` files are read-only workflow configuration,
-  not memory artifacts. They are shared by all requests selecting that user config and do not inherit API-key or
-  discussion isolation. Client-specific profile information must use `{Discussion_Directory}` or the state document.
+  hand-writing the Markdown file only when unencrypted and updates are stopped.
+* Static configuration files read from shared paths do not inherit API-key or discussion isolation. Every
+  request selecting that configuration can read the same data. Keep client-specific information under
+  `{Discussion_Directory}` or in the state document.
 
 -----
 
@@ -433,8 +513,8 @@ similarity is brute-force cosine in the standard library.
 the state document: a failure must not cause re-extraction), when `embeddingEndpointName` is set in the discussion
 settings. It embeds the chunk's new memories plus up to `embeddingBackfillBatchSize` (default 20) older un-embedded
 memories per processed chunk (a single memory pass may process several chunks); this is the lazy backfill that heals
-existing databases without a bulk job. Best-effort: all failures
-are logged and swallowed; memories without embeddings remain fully searchable via BM25. The standalone
+existing databases without a bulk job. Embedding errors are logged, and memories without
+embeddings remain searchable via BM25. Cancellation propagates through both the embedding and state update steps. The standalone
 `Scripts/backfill_embeddings.py` script performs the same backfill in bulk against a database file directly,
 with no Wilmer config resolution.
 
@@ -527,8 +607,8 @@ key topics, and the second step will write a structured JSON memory object for e
         * `{agent1Input}`: The raw text chunk to be processed.
 
 3. **Create the Memory Workflow**: Create a new workflow file (e.g.,
-   `Public/Configs/Workflows/my-vector-memory-workflow.json`). The final output of this workflow (from the last node
-   where `returnToUser` is `true`) will become the new memory.
+   `Public/Configs/Workflows/<username>/my-vector-memory-workflow.json`). The writer parses the
+   responder's output to obtain the memory records.
 
    *Workflow Definition (`.../my-vector-memory-workflow.json`):*
 

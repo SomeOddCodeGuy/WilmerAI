@@ -1,11 +1,49 @@
-# /Middleware/workflows/models/execution_context.py
+# Middleware/workflows/models/execution_context.py
+"""Execution data for individual nodes and synchronous conversation chunks."""
+
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 from typing import Dict, Any, List, Optional, TYPE_CHECKING
+
+from Middleware.utilities.sensitive_logging_utils import get_sensitive_logger
 
 # Forward reference to avoid circular imports
 if TYPE_CHECKING:
     from Middleware.models.llm_handler import LlmHandler
     from Middleware.workflows.managers.workflow_variable_manager import WorkflowVariableManager
+
+
+@dataclass
+class ChunkProgress:
+    """Track whether a chunk child can stop for a safe memory retry.
+
+    Attributes:
+        retry_safe (bool): False once a node with independent effects starts.
+        pending (bool): Stop this child and withhold its cursor update.
+        group_number (int): Count of committed groups before this child.
+        earlier_hashes (set[str]): Content hashes already seen before this group.
+    """
+    retry_safe: bool = True
+    pending: bool = False
+    group_number: int = 0
+    earlier_hashes: set[str] = field(default_factory=set)
+
+
+# A chunk can run several nested workflows, each with its own ExecutionContext.
+active_chunk: ContextVar[ChunkProgress | None] = ContextVar("active_chunk", default=None)
+
+
+def defer_chunk_memory() -> None:
+    """Leave a failed memory group pending unless repeating it risks duplicating effects."""
+    progress = active_chunk.get()
+    if progress is None:
+        return
+    if progress.retry_safe:
+        progress.pending = True
+    else:
+        get_sensitive_logger(__name__).warning(
+            "Chunk memory failed after another action. Continuing without a group retry. "
+            "Run memory before other actions to allow retries.")
 
 
 @dataclass

@@ -104,9 +104,9 @@ WilmerAI includes a four-part memory system that provides long-term context for 
 
 ### Per-User Encryption and Data Isolation
 
-> **Encryption is off by default. If enabled, losing the API key permanently loses access to encrypted data.**
-> There is no key reset or recovery mechanism, and encrypted backups also require the key. Save it securely and
-> back up existing files before enabling encryption.
+> **Experimental. Encryption is off by default. If enabled, losing the API key permanently loses access to encrypted data.**
+> There is no key reset or recovery mechanism, and encrypted backups also require the key. Store the original key securely
+> and keep the exact workflow selection. Make an independent backup before enabling encryption.
 
 When a client sends an `Authorization: Bearer <key>` header, WilmerAI stores built-in discussion state in a directory
 derived from the key. Workflow-authored discussion files receive the same scope when their paths start with
@@ -124,9 +124,12 @@ to query a local Wikipedia database to provide factual context for a response.
 
 ### Tool Calling and Structured Output
 
-Front-ends that use OpenAI-style tool calling work through WilmerAI end to end: tool definitions pass through to the
-backend, tool call responses relay back, and multi-round tool loops work reliably through authored-prompt workflows
-via native delivery of the live tool exchange. On backends with constrained decoding, demanded tool calls
+WilmerAI can forward OpenAI-style tool definitions to the backend and relay proposed calls to the frontend.
+The frontend decides which calls to run and sends the results back. The shared General and Task examples
+include results in their XML prompts. Authored prompts using legacy history can send the trailing tool
+exchange as native messages on compatible chat backends.
+
+On backends with constrained decoding, demanded tool calls
 (`tool_choice` forced or `"required"`) are grammar-enforced, and any workflow node can pin its output to a JSON
 Schema on supported endpoints. Downstream nodes should validate the returned JSON before using it. See
 [Tool Calling and Structured Output](Core_Features/Tool_Calling_And_Structured_Output.md).

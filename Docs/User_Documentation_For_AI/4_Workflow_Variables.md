@@ -21,8 +21,8 @@ Illustrative fragment; replace omitted content before using it in a configuratio
 
 ```text
 {
-  "persona": "You are a coding assistant.",
-  "nodes": [{ "systemPrompt": "{persona}", ... }]
+  "review_instructions": "Review the sample for coding errors.",
+  "nodes": [{ "systemPrompt": "{review_instructions}", ... }]
 }
 ```
 
@@ -37,6 +37,8 @@ Illustrative fragment; replace omitted content before using it in a configuratio
 
 | Variable | Description |
 |---|---|
+| `{chat_user_prompt_conversation}` | Escaped XML dialogue with roles, speakers, available captions and next speaker. |
+| `{tool_call_results}` | Linked records with tool names, arguments, outputs, attached tool image descriptions and reported errors. Supply the enclosing tags yourself. |
 | `{chat_user_prompt_last_one}` | Last message as raw text. Also: `_last_two`, `_last_three`, `_last_four`, `_last_five`, `_last_ten`, `_last_twenty`. |
 | `{chat_user_prompt_n_messages}` | Last N messages (N set by node property `nMessagesToIncludeInVariable`, default 5). |
 | `{chat_user_prompt_estimated_token_limit}` | Messages fitting within estimated token budget (set by `estimatedTokensToIncludeInVariable`, default 2048). |
@@ -45,7 +47,15 @@ Illustrative fragment; replace omitted content before using it in a configuratio
 | `{chat_user_prompt_without_system}` | Full conversation (no system messages) as raw text. |
 | `{messages}` | Full conversation as list of dicts. Most useful with Jinja2: `{% for m in messages %}`. |
 
-Each `chat_user_prompt_*` variable has a `templated_user_prompt_*` counterpart that wraps messages in the LLM's chat template.
+The first two variables require `toolHistoryMode: "variables"` and `serializeConversation: true`.
+Use both in an authored prompt to keep tool markers linked to the supplied results. This mode does
+not append a native exchange. See [the XML example](../User_Documentation/Setup/Workflow_Details/Workflow_Variables.md#conversation-xml-and-tool-results).
+
+The shared `chat-ui` General and Task routes assume 65,536 tokens per request and select up to 16,000 estimated
+tool tokens from the latest two user turns. See [shared workflow budgets](../User_Documentation/Setup/Workflow_Details/Workflow_Variables.md#shared-workflow-budgets)
+for the dialogue, reasoning and reply allowances.
+
+The following formatting options and the corresponding `templated_user_prompt_*` variables apply to plain history.
 
 **Formatting options for `chat_user_prompt_*`:**
 - Node-level `addUserAssistantTags` (bool): Prefix messages with `User: ` / `Assistant: `.
@@ -56,14 +66,14 @@ Each `chat_user_prompt_*` variable has a `templated_user_prompt_*` counterpart t
 
 | Variable | Example |
 |---|---|
-| `{todays_date_pretty}` | "September 13, 2025" |
-| `{todays_date_iso}` | "2025-09-13" |
-| `{YYYY_MM_DD}` | "2025_09_13" (underscore format, good for filenames) |
-| `{current_time_12h}` | "04:30 PM" |
+| `{todays_date_pretty}` | "January 01, 2026" |
+| `{todays_date_iso}` | "2026-01-01" |
+| `{YYYY_MM_DD}` | "2026_01_01" (underscore format, good for filenames) |
+| `{current_time_12h}` | "4:30 PM" |
 | `{current_time_24h}` | "16:30" |
-| `{current_month_full}` | "September" |
-| `{current_day_of_week}` | "Saturday" |
-| `{current_day_of_month}` | "13" |
+| `{current_month_full}` | "January" |
+| `{current_day_of_week}` | "Thursday" |
+| `{current_day_of_month}` | "01" |
 
 ## Context and Memory Variables
 
@@ -74,7 +84,8 @@ Each `chat_user_prompt_*` variable has a `templated_user_prompt_*` counterpart t
 | `{time_context_summary}` | Natural language summary of conversation timeline. |
 
 Do not construct a state path from only `{Discussion_Id}`. That value does not include the API-key scope used by
-built-in memory. The raw API key and its hash are not workflow variables.
+built-in memory. `{Discussion_Directory}` includes the hash for keyed requests. Neither the raw key nor the hash
+has a dedicated workflow variable.
 
 **Do NOT use `{current_chat_summary}`**; it is defined but never populated. Use `GetCurrentSummaryFromFile` node instead.
 

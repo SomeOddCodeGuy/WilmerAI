@@ -18,14 +18,12 @@ native sampler overrides after donor translation or legacy file loading.
 
 ### The Shared Collections
 
-Most example users draw from one of four interchangeable "shared" collections. All four expose the same role names, so a
-workflow written against one runs against any of them; the only differences are how reasoning is produced and whether
-images are handled.
+The six `chat-ui` profiles draw from four endpoint collections. Check the available roles before switching.
 
 | Collection          | Folder                            | Reasoning                                          | Images                              |
 |---------------------|-----------------------------------|----------------------------------------------------|-------------------------------------|
-| Base                | `_shared`                         | Native (the reasoning roles think for themselves)  | No                                  |
-| Manual CoT          | `_shared_manual_cot`              | Enforced by the workflow; model thinking disabled  | No                                  |
+| Base                | `_shared`                         | Native (the reasoning roles think for themselves)  | Direct on compatible nodes and models |
+| Manual CoT          | `_shared_manual_cot`              | Enforced by the workflow; model thinking disabled  | Direct on compatible nodes and models |
 | Base + Vision       | `_shared_discussionid`            | Native                                             | Yes, via a discussion-id vision node |
 | Manual CoT + Vision | `_shared_manual_cot_discussionid` | Enforced by the workflow; model thinking disabled  | Yes, via a discussion-id vision node |
 
@@ -41,7 +39,8 @@ Use each role's endpoint name for its embedded preset donor:
   the non-CoT collections.
 * `Worker-Endpoint`: Task-processing model. Thinking disabled.
 * `Vision-Endpoint`: The vision model. Present only in the `*_discussionid` collections. The vision
-  node writes its description of an image to the discussion's files, so the image is not reprocessed on later turns.
+  node can reuse complete [cached descriptions](../Setup/Workflow_Details/Nodes/Image_Processor.md#vision-response-caching)
+  even when the original message is outside the window for new vision calls.
 
 #### Native reasoning vs. manual chain-of-thought
 
@@ -69,30 +68,27 @@ and Responder models.
 
 ### The Wikipedia Example Users
 
-The wikipedia example users (`_wikipedia_multi_step_workflow`, `_wikipedia_quick_workflow`) are worker
-bots, not chatbots, so they get their own collection in `Public/Configs/Endpoints/_example_wikipedia` and
-`Public/Configs/Presets/<ApiPresetType>/_example_wikipedia`, kept separate from the chatbot `_example_users`:
+The Wikipedia example users (`_wikipedia_multi_step_workflow`, `_wikipedia_quick_workflow`) use
+`Public/Configs/Endpoints/_example_wikipedia` with embedded sampler settings. Use each endpoint name
+for both `endpointName` and `preset`.
 
 * `Rag-Fast-Endpoint`: A fast, light model that handles its context window well,
   used to read and summarize retrieved article text. Thinking disabled.
-* `Vision-Endpoint` / `Vision-Preset`: The vision model, used by the image-capable wiki workflows.
+* `Vision-Endpoint`: The vision model, used by the image-capable wiki workflows.
 
 These two roles are what the `_offline_wikipedia_researcher/Wiki_*` workflows reference, so any user that runs those
 workflows resolves them against its own endpoint/preset collection.
 
 -----
 
-### The Responder / Thinker Example Users
+### Optional Endpoint Templates
 
-Two example users run a manual think-then-respond pattern and share the endpoints and presets in
-`Public/Configs/Endpoints/_example_users` and `Public/Configs/Presets/<ApiPresetType>/_example_users`:
+`Public/Configs/Endpoints/_example_users` contains reusable endpoint templates for custom workflows.
+The generation endpoints include embedded sampler settings. Set `preset` to the endpoint name to use them.
 
-* `Responder-Endpoint` / `Responder-Preset`: Your best talker. Used to give the final response to the user after other
-  models have thought about it.
-* `Thinker-Endpoint` / `Thinker-Preset`: Tasked with thinking through a situation and responding with a breakdown. This
-  could be a reasoning model, but it does not have to be; the workflow supplies the structure, so native reasoning is
-  typically disabled.
-* `Memory-Generation-Endpoint` / `Memory-Generation-Preset`: The model with the best contextual understanding for
-  writing memories. If it is writing a memory, it needs to really 'get' what it is reading.
-* `Vision-Endpoint` / `Vision-Preset`: Your vision model.
-* `Worker-Endpoint` / `Worker-Preset`: Your workhorse. Whatever model does the best grunt work at a good speed.
+* `Responder-Endpoint` writes a final response after other models have analyzed the task.
+* `Thinker-Endpoint` breaks down a task for the responder.
+* `Memory-Generation-Endpoint` writes memories.
+* `Vision-Endpoint` describes images.
+* `Worker-Endpoint` handles intermediate tasks.
+* `Embedding-Endpoint` supplies embeddings for semantic memory search.

@@ -22,30 +22,32 @@ can be used throughout the workflow.
 
 **Example Workflow Structure (`MyWorkflow.json`):**
 
-Partial workflow example: supply any omitted `endpointName` and `preset` fields for LLM nodes before running it.
+This example uses the `_example_users` endpoint collection. Configure `Responder-Endpoint` or substitute your
+own endpoint and preset. Use an existing discussion with indexed project notes.
 
 ```json
 {
-  "persona": "You are a helpful and creative AI assistant.",
+  "report_instructions": "Summarize the project notes in plain language.",
   "nodes": [
     {
       "title": "First Node: Gather Data",
       "type": "VectorMemorySearch",
-      "endpointName": "Creative-Fast-Endpoint"
+      "input": "project;milestone;decision"
     },
     {
       "title": "Second Node: Respond to User",
       "type": "Standard",
-      "systemPrompt": "{persona}",
-      "prompt": "Based on this information: {agent1Output}\n\nPlease answer the user's question.",
-      "endpointName": "Creative-Fast-Endpoint",
+      "systemPrompt": "{report_instructions}",
+      "prompt": "Project notes: {agent1Output}\n\nQuestion: {chat_user_prompt_last_one}",
+      "endpointName": "Responder-Endpoint",
+      "preset": "Responder-Endpoint",
       "returnToUser": true
     }
   ]
 }
 ```
 
-In this example, `persona` is a custom variable.
+In this example, `report_instructions` is a custom variable.
 
 ### 2\. Nodes
 
@@ -83,14 +85,14 @@ Workflows have access to a variable system that allows for dynamic content. Thes
 fields within a node, such as `prompt`, `systemPrompt`, and `filepath`.
 
 * **Custom Variables**: As shown previously, any key-value pair defined at the root of the workflow JSON object becomes
-  a reusable variable (e.g., `{persona}`).
+  a reusable variable (e.g., `{report_instructions}`).
 
 * **Node Output Variables**: The `{agent#Output}` variables that pass data sequentially between nodes.
 
 * **Built-in System Variables**: The system provides a set of pre-populated variables for accessing contextual
   information. Key examples include:
 
-    * **Date & Time**: `{todays_date_pretty}` (e.g., "September 1, 2025"), `{current_time_24h}` (e.g., "18:41").
+    * **Date & Time**: `{todays_date_pretty}` (e.g., "January 01, 2026"), `{current_time_24h}` (e.g., "18:41").
     * **Conversation History**: Variables for accessing recent turns, such as `{chat_user_prompt_last_one}` or
       `{templated_user_prompt_last_ten}`.
     * **Full Conversation**: The `{messages}` variable provides the entire conversation history as a list of objects,
@@ -112,7 +114,7 @@ available node categories and some key examples.
 * **`PythonModule`**: Executes a custom Python script and returns its string output.
 * **`GetCustomFile`**: Reads the content of a local text file. Supports variables in the filepath, including
   `{Discussion_Directory}` for canonical per-discussion paths and `{YYYY_MM_DD}` for dated paths.
-* **`SaveCustomFile`**: Saves a string to a local text file. Supports variables in both `filepath` and `content`.
+* [`SaveCustomFile`](../Setup/Workflow_Details/Nodes/SaveCustomFile.md) is **Experimental**. It writes plaintext and overwrites by default. Back up the target first.
 * **`ImageProcessor`**: Generates a text description for an image supplied by the user.
 * **`StaticResponse`**: Responds back with a hardcoded string that is defined on the node itself.
 
@@ -142,8 +144,8 @@ This category contains nodes for creating, retrieving, and managing conversation
 
 * **`QualityMemory`**: The primary and **only recommended node for creating memories**. It analyzes recent conversation
   history and, if thresholds are met, generates and saves new memories to storage (either vector DB or `.json` file).
-  This node produces **no direct output** (`{agent#Output}` is empty) and is designed to run as a background task,
-  typically at the end of a workflow, to avoid delaying the user's response.
+  With a discussion ID it saves memories without returning the facts. Place it before a search to include new
+  records or after a streaming responder to defer the update.
 * **`RecentMemory`**: A dual-function node that first blocks execution to create memories and then retrieves
   them. It is **not recommended for use** due to its inefficient, blocking behavior.
 
@@ -178,14 +180,15 @@ This category contains nodes for creating, retrieving, and managing conversation
 
 ## Putting It All Together: A Practical Example
 
-The following workflow demonstrates how these components work together. It defines a persona, uses one node to retrieve
-relevant facts from memory, and a second node to synthesize those facts into a response for the user.
+The following workflow demonstrates how these components work together. It retrieves relevant notes, uses them to answer
+a project question and checks whether the latest turn needs to be stored in memory.
 
-Partial workflow example: supply any omitted `endpointName` and `preset` fields for LLM nodes before running it.
+This example uses the `_example_users` endpoint collection. Configure `Responder-Endpoint` or substitute your
+own endpoint and preset. Use an existing discussion with indexed project notes.
 
 ```json
 {
-  "persona": "You are a helpful AI assistant who always uses retrieved facts to inform your answers.",
+  "report_instructions": "Use the retrieved project notes to answer the question. Identify any missing information.",
   "nodes": [
     {
       "title": "Gather Relevant Memories",
@@ -196,24 +199,24 @@ Partial workflow example: supply any omitted `endpointName` and `preset` fields 
     {
       "title": "Respond to User Using Memories",
       "type": "Standard",
-      "systemPrompt": "{persona}",
-      "prompt": "Based on the following relevant information:\n\n---\n{agent1Output}\n---\n\nPlease answer the user's most recent question.",
-      "endpointName": "Ollama-Endpoint-Default",
+      "systemPrompt": "{report_instructions}",
+      "prompt": "Based on the following relevant information:\n\n---\n{agent1Output}\n---\n\nQuestion: {chat_user_prompt_last_one}",
+      "endpointName": "Responder-Endpoint",
+      "preset": "Responder-Endpoint",
       "returnToUser": true
     },
     {
-      "title": "(In Background) Update memories with the latest turn",
+      "title": "Check for new memories",
       "type": "QualityMemory"
     }
   ]
 }
 ```
 
-1. A custom variable `persona` is defined.
+1. A custom variable `report_instructions` is defined.
 2. The first node (`VectorMemorySearch`) runs a search using the user's last prompt as input. Its output (the retrieved
    memories) is stored in the `{agent1Output}` variable.
-3. The second node (`Standard`) runs. It is the **responder** (`"returnToUser": true`). It uses both the `{persona}`
-   variable and the `{agent1Output}` variable to construct a final prompt for the LLM. The LLM's response is then sent
-   to the user.
-4. The third node (`QualityMemory`) runs last. It has no output and does not delay the response to the user. It analyzes
-   the conversation that just occurred and creates a new memory chunk if necessary.
+3. The second node (`Standard`) runs. It is the **responder** (`"returnToUser": true`). It uses both the `{report_instructions}`
+   variable and the `{agent1Output}` variable to construct a final prompt for the LLM.
+4. The third node (`QualityMemory`) runs last. It checks the supplied history and writes memories when due.
+   Buffered replies wait for the workflow to finish.

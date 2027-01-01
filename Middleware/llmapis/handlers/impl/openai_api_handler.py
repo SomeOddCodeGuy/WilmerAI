@@ -1,4 +1,6 @@
-# middleware/llmapis/handlers/impl/openai_api_handler.py
+# Middleware/llmapis/handlers/impl/openai_api_handler.py
+"""Translate messages and responses for OpenAI-compatible chat APIs."""
+
 import base64
 import binascii
 import io
@@ -13,6 +15,7 @@ from PIL import Image
 from Middleware.exceptions.invalid_llm_response_error import InvalidLlmResponseError
 from Middleware.llmapis.handlers.base.base_chat_completions_handler import BaseChatCompletionsHandler
 from Middleware.llmapis.handlers.base.image_injection import inject_images_into_messages
+from Middleware.models.generated_text import CappedText, provider_text
 
 from Middleware.utilities.sensitive_logging_utils import get_sensitive_logger
 
@@ -30,9 +33,7 @@ class OpenAiApiHandler(BaseChatCompletionsHandler):
     OpenAI's streaming and non-streaming responses.
 
     This handler also supports multimodal conversations including images.
-    When image messages are present, they are processed (from URLs, base64
-    strings, or file URIs) and formatted into the message list as required
-    by OpenAI-compatible vision APIs.
+    Image blocks accept HTTP(S) URLs, data URIs and base64 images.
     """
 
     @property
@@ -80,8 +81,10 @@ class OpenAiApiHandler(BaseChatCompletionsHandler):
             chunk_data = json.loads(data_str)
             choice = chunk_data.get("choices", [{}])[0]
             delta = choice.get("delta", {})
-            token = delta.get("content", "")
             finish_reason = choice.get("finish_reason")
+            if finish_reason in ("length", "max_tokens") and not isinstance(delta, dict):
+                return {"token": "", "finish_reason": finish_reason}
+            token = provider_text(delta.get("content"))
 
             result = {'token': token, 'finish_reason': finish_reason}
             tool_calls_delta = delta.get("tool_calls")
@@ -95,7 +98,7 @@ class OpenAiApiHandler(BaseChatCompletionsHandler):
             # TypeError/AttributeError cover chunks whose JSON parses to a non-dict,
             # or whose 'choices' entries are not dicts; malformed chunks are skipped,
             # not fatal to the stream.
-            logger.warning(f"Could not parse OpenAI stream data string: {data_str}")
+            logger.warning("Could not parse OpenAI stream data string.")
             return None
 
     def _parse_non_stream_response(self, response_json: Dict) -> Union[str, Dict[str, Any]]:
@@ -103,7 +106,7 @@ class OpenAiApiHandler(BaseChatCompletionsHandler):
         Extracts the generated text from a non-streaming OpenAI-compatible API response.
 
         This method navigates the JSON structure of a complete OpenAI response
-        to find and return the main message content. When tool calls are present,
+        to find and return the main message content. For uncapped tool calls it
         returns a dictionary with content, tool_calls, and finish_reason.
 
         Args:
@@ -112,12 +115,13 @@ class OpenAiApiHandler(BaseChatCompletionsHandler):
         Returns:
             Union[str, Dict[str, Any]]: The extracted text content from
             `choices[0].message.content`, or a dictionary with 'content',
-            'tool_calls', and 'finish_reason' keys when tool calls are present,
-            or an empty string for a valid message with missing, null, or empty content.
+            'tool_calls', and 'finish_reason' keys for uncapped tool calls,
+            or an empty string for a valid message without text. An explicit limit
+            returns CappedText even when the message or content is invalid.
 
         Raises:
-            InvalidLlmResponseError: If the response envelope, message, or content
-                fields have invalid structure. The error does not include the body.
+            InvalidLlmResponseError: If the envelope or uncapped message fields
+                have invalid structure. The error does not include the body.
         """
         if not isinstance(response_json, dict):
             raise InvalidLlmResponseError("OpenAI response must be an object.")
@@ -125,6 +129,8 @@ class OpenAiApiHandler(BaseChatCompletionsHandler):
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
             raise InvalidLlmResponseError("OpenAI response requires a nonempty choices array of objects.")
         message = choices[0].get('message')
+        if choices[0].get('finish_reason') in ('length', 'max_tokens'):
+            return CappedText(provider_text(message.get('content')) if isinstance(message, dict) else "")
         if not isinstance(message, dict):
             raise InvalidLlmResponseError("OpenAI response requires a choices[0].message object.")
         content = message.get('content')
@@ -150,7 +156,7 @@ class OpenAiApiHandler(BaseChatCompletionsHandler):
         This method first calls the parent implementation to get a standard, clean
         conversation list, then runs the shared image-injection traversal with the
         OpenAI block format (images appended after the text block). On failure the
-        conversation is reverted to text-only with an error note.
+        conversation is reverted to text only.
 
         Assistant messages carrying an empty or null ``tool_calls`` key (residue
         from clients replaying history) have the key stripped, because the OpenAI
@@ -178,10 +184,6 @@ class OpenAiApiHandler(BaseChatCompletionsHandler):
             to_image_block=self._process_single_image_source,
             images_first=False,
             api_label="OpenAI",
-            missing_user_fallback_text=(
-                "There was an error processing an image. Please assist based on prior text, "
-                "and state that you were unable to see the image."
-            ),
         )
 
     @staticmethod
@@ -223,7 +225,7 @@ class OpenAiApiHandler(BaseChatCompletionsHandler):
         if OpenAiApiHandler.is_valid_http_url(content):
             return {"type": "image_url", "image_url": {"url": content}}
 
-        logger.warning(f"Skipping unrecognized image source: {content[:100]}...")
+        logger.warning("Skipping unrecognized image source.")
         return None
 
     @staticmethod

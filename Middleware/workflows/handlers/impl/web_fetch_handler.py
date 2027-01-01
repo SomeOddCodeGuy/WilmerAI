@@ -1,4 +1,5 @@
-# /Middleware/workflows/handlers/impl/web_fetch_handler.py
+# Middleware/workflows/handlers/impl/web_fetch_handler.py
+"""Fetch a configured HTTP response and format the selected result for the workflow."""
 
 import json
 import logging
@@ -16,13 +17,14 @@ import requests
 
 from Middleware.utilities.network_security_utils import check_url_allowed
 from Middleware.utilities.process_utils import run_process_readers
+from Middleware.utilities.recovery_utils import report_degradation
 from Middleware.utilities.redirect_policy import (
     SENSITIVE_HEADERS, should_strip_credentials, request_without_redirects,
     redirect_method_and_body, resolve_redirect_url,
 )
 from Middleware.workflows.handlers.base.base_workflow_node_handler import BaseHandler
 from Middleware.workflows.handlers.impl.extension_node_helpers import (
-    maybe_stream, resolve_allowed_hosts, validate_bool, validate_max_bytes, validate_timeout,
+    WorkflowErrorText, maybe_stream, resolve_allowed_hosts, validate_bool, validate_max_bytes, validate_timeout,
 )
 from Middleware.workflows.models.execution_context import ExecutionContext
 
@@ -153,8 +155,9 @@ class WebFetchHandler(BaseHandler):
             context (ExecutionContext): The central object containing all runtime data for the node.
 
         Returns:
-            Any: A string payload (text/JSON-serialized), or a streaming generator
-                 wrapping that payload when `context.stream` is True.
+            Any: Text or serialized JSON, streamed when requested. A returned curl
+                timeout diagnostic is marked for internal use, including a full
+                envelope containing a partial response.
 
         Raises:
             ValueError: If required config is missing, an enum field has an invalid
@@ -253,12 +256,19 @@ class WebFetchHandler(BaseHandler):
                     self._load_capped_content(response, max_bytes)
             except (requests.exceptions.RequestException, _ResponseTooLargeError) as exc:
                 error_response = getattr(exc, "response", None)
-                logger.warning("WebFetch request failed: %s", exc)
+                curl_timeout = transport == "curl" and isinstance(exc, requests.exceptions.Timeout)
+                if curl_timeout:
+                    report_degradation("WebFetch", "Curl timed out. Check the destination and timeout setting.")
+                else:
+                    logger.warning("WebFetch request failed: %s", exc)
                 if on_error == "raise":
                     raise
                 if cap_enabled and error_response is not None:
                     self._load_capped_error_body(error_response, max_bytes)
-                return maybe_stream(self._format_error(exc, output_format), context)
+                result = self._format_error(exc, output_format)
+                if curl_timeout and (error_response is None or output_format == "full"):
+                    return WorkflowErrorText(result)
+                return maybe_stream(result, context)
 
             try:
                 result = self._format_response(response, output_format)

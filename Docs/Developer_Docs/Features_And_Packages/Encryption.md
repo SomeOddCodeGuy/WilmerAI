@@ -20,10 +20,9 @@ encryption and isolation feature addresses two concerns in this scenario:
   a subdirectory derived from a hash of the key. Workflow files rooted at `{Discussion_Directory}` use that same
   directory. This prevents file collisions between different keys even if they share the same `discussionId`.
 
-- **File Encryption**: All discussion JSON files can be encrypted at rest using Fernet symmetric encryption. The
-  encryption key is derived from the API key itself, so only a client with the correct API key can read the data.
-  Encryption is gated by the `encryptUsingApiKey` user configuration setting (default: `false`). When disabled, files
-  are stored as plaintext even if an API key is present.
+- **File Encryption**: With a Bearer key and `encryptUsingApiKey: true`, WilmerAI encrypts supported discussion
+  JSON and built-in state documents on write using Fernet. Reading encrypted files requires the original API key
+  and workflow selection. Disabling encryption does not decrypt existing files.
 
 Directory isolation activates automatically when an `Authorization: Bearer <key>` header is present on the incoming
 HTTP request. File encryption additionally requires `encryptUsingApiKey: true` in the selected workflow config. The
@@ -31,9 +30,8 @@ Bearer value is not validated as a login credential. When no key is present, cli
 share the same directory.
 
 SQLite database encryption is not included in this implementation. The vector memory databases
-(`<id>_vector_memory.db`) and the locking database remain unencrypted. Encrypting SQLite requires compiling against
-SQLCipher (a third-party encrypted SQLite fork), which introduces native build dependencies and significantly
-complicates cross-platform distribution. This is deferred as a non-trivial task.
+(`vector_memory.db`, or legacy `<id>_vector_memory.db`) and the locking database remain unencrypted. Protect these files separately if
+your deployment requires encryption at rest.
 
 -----
 
@@ -52,7 +50,7 @@ complicates cross-platform distribution. This is deferred as a non-trivial task.
 | `Middleware/api/workflow_gateway.py` | Passes the API key from the API layer to the `WorkflowManager`. |
 | `Middleware/workflows/managers/workflow_manager.py` | Passes the API key to the `WorkflowProcessor`. |
 | `Middleware/workflows/processors/workflows_processor.py` | Stores the API key as `self.api_key` and threads it into `ExecutionContext` and all services that need it. |
-| `Middleware/workflows/managers/workflow_variable_manager.py` | Exposes the resolved canonical directory as `{Discussion_Directory}` without exposing the raw key or its hash. |
+| `Middleware/workflows/managers/workflow_variable_manager.py` | Resolves `{Discussion_Directory}` including the hash component for keyed requests. |
 
 -----
 
@@ -103,8 +101,8 @@ cost to brute-force attempts.
 In current deployments, this "username" is the selected file under `Public/Configs/Users`, which commonly represents a
 workflow selection rather than a human identity. Directory scope depends only on the API-key hash, but the encryption
 key also depends on this selection. Consequently, the same key and discussion ID can resolve to one directory while
-different workflow selections derive incompatible encryption keys. Until a versioned key-derivation migration removes
-that coupling, encrypted discussions must keep using the same selected user config.
+different workflow selections derive incompatible encryption keys. Keep the original user config name and API key
+for encrypted discussions.
 
 Two convenience wrappers handle the common pattern of "derive if present, else None":
 
@@ -127,7 +125,7 @@ The `get_discussion_file_path()` function is the central path-building function 
 an optional `api_key_hash` parameter:
 
 ```python
-def get_discussion_file_path(discussion_id, file_name, api_key_hash=None):
+def get_discussion_file_path(discussion_id, file_name, api_key_hash=None, *, create=True):
     # Without api_key_hash:
     #   {discussions_root}/{discussion_id}/{file_name}.json
     #
@@ -152,14 +150,15 @@ All derived path functions propagate this parameter:
 - `get_discussion_context_compactor_old_file_path(discussion_id, api_key_hash=None)`
 - `get_discussion_context_compactor_oldest_file_path(discussion_id, api_key_hash=None)`
 
-The hash-based subdirectory is created automatically by `os.makedirs()` when files are first written.
+By default, resolving a discussion directory can create it even during a read. Vision cache
+lookups pass `create=False`. The writer creates a missing directory when saving the cache.
 
 `WorkflowVariableManager.generate_variables()` exposes the same directory to operator-authored workflows as
 `{Discussion_Directory}`. It delegates to `get_discussion_folder_path(context.discussion_id,
 api_key_hash=context.api_key_hash)`. The variable is resolved lazily, cannot be overridden by a user-wide variable, and
 raises `ValueError` when referenced without a discussion ID. This fail-closed behavior prevents a missing ID from
-turning a path such as `{Discussion_Directory}/state.md` into a shared or filesystem-root path. The raw API key and hash
-are intentionally not exposed as workflow variables.
+turning a path such as `{Discussion_Directory}/state.md` into a shared or filesystem-root path. Neither the raw API key nor its
+hash has a dedicated workflow variable. A keyed directory path includes the 16-character hash.
 
 ### File Encryption (`file_utils.py`)
 
@@ -185,9 +184,10 @@ Before replacing an existing file, the writer reads it through `_read_json_file`
 key, disabled encryption on ciphertext, invalid JSON, or an I/O error aborts the write and preserves the existing file.
 This applies to direct timestamp, tracker, and vision-cache writes as well as read-modify-write memory operations.
 
-Built-in JSON and state-document existence checks use `_path_exists`, which calls `Path.stat()` and treats only
-`FileNotFoundError` as absence. Other metadata errors propagate before reading defaults or replacing files, including
-state backups. Python 3.14's `Path.exists()` suppresses these errors and must not be used for these preservation checks.
+Built-in JSON and state-document checks use `_path_exists`. After `Path.stat()` reports a missing
+file, the helper checks again with `follow_symlinks=False`. An existing dangling link raises
+`OSError` so a new file cannot replace it. Other metadata errors also propagate before writing
+defaults or replacing files, including state backups.
 
 When `encryption_key` is provided:
 1. Serializes data to JSON bytes.
@@ -197,7 +197,7 @@ When `encryption_key` is provided:
 When `encryption_key` is `None`:
 - Writes plaintext JSON (original behavior).
 
-Every public file I/O function in `file_utils.py` accepts and passes through an `encryption_key` parameter:
+These discussion helpers accept an `encryption_key` parameter.
 
 - `ensure_json_file_exists()` (via its read/write path)
 - `read_chunks_with_hashes()`
@@ -302,20 +302,22 @@ created (e.g., sub-workflows, memory parser workflows), since each new processor
 
 ### What Is Encrypted
 
-All JSON discussion files written through `file_utils.py`:
-- Memory files (`_memories.json`)
-- Chat summary files (`_chat_summary.json`)
-- Timestamp files (`_timestamps.json`)
-- Vision response cache files (`_vision_responses.json`)
-- Condensation tracker files (`_condensation_tracker.json`)
-- Context compactor state files (`_context_compactor_old.json`, `_context_compactor_oldest.json`)
+With a Bearer key and encryption enabled, `file_utils.py` encrypts these discussion files on write.
 
-The built-in `state_document.md` and its `.bak` backup also use optional Fernet encryption through the text-file
-helpers. Custom workflow text files remain plaintext.
+- Memory files (`memories.json`)
+- Chat summary files (`chat_summary.json`)
+- Timestamp files (`timestamps.json`)
+- Vision response cache files (`vision_responses.json`)
+- Condensation tracker files (`condensation_tracker.json`)
+- Context compactor state files (`context_compactor_old.json`, `context_compactor_oldest.json`)
+
+The built-in `state_document.md` uses optional Fernet encryption through the text-file helpers. Its single
+`.bak` copy keeps the previous bytes and may still be plaintext after opt-in. Custom workflow text files
+remain plaintext.
 
 ### What Is NOT Encrypted
 
-- **SQLite databases**: The vector memory database (`_vector_memory.db`) and the locking database remain unencrypted.
+- **SQLite databases**: The vector memory database (`vector_memory.db`) and the locking database remain unencrypted.
   SQLite encryption requires SQLCipher or a similar native-compiled fork, which adds cross-platform build complexity.
   Vector memory databases also store readable memory text and metadata, not only embeddings. Locking databases may
   contain discussion IDs. Protect their directories accordingly. See section 7 for implementation considerations.
@@ -323,8 +325,8 @@ helpers. Custom workflow text files remain plaintext.
   not encrypted. These are system configuration, not per-user discussion data.
 - **Custom text files**: `GetCustomFile`, `SaveCustomFile`, and `ConversationChunkProcessor` files are plaintext. Using
   `{Discussion_Directory}` gives them the canonical API-key directory scope, but does not encrypt their content.
-- **Log files**: Application logs remain plaintext. However, when encryption is enabled, sensitive content (prompts,
-  LLM responses, payloads) is redacted from logs. See section 5.1 below.
+- **Log files**: Application logs remain plaintext. Active encryption enables request redaction for the
+  logging helpers described in section 5.1.
 
 ### Backwards Compatibility
 
@@ -337,8 +339,8 @@ helpers. Custom workflow text files remain plaintext.
 
 ### Discussion File Directory Layout Migration
 
-All discussion files have been consolidated into per-discussion-id subdirectories. The central
-`get_discussion_file_path()` function in `config_utils.py` handles backwards compatibility:
+For unkeyed discussion JSON files, `get_discussion_file_path()` in `config_utils.py` checks
+both the nested and legacy locations.
 
 1. It first checks for the new nested path: `{dir}/{discussion_id}/{file_name}.json`
 2. If that file does not exist, it checks for a legacy flat file: `{dir}/{discussion_id}_{file_name}.json`
@@ -349,9 +351,9 @@ Existing flat files remain readable and continue to be written at their resolved
 them. New files use nested storage; an existing nested file takes precedence. Relocating legacy files is an explicit
 operator migration performed while the server is stopped.
 
-With API key isolation, the layout adds a hash-based subdirectory:
-`{dir}/{api_key_hash}/{discussion_id}/{file_name}.json`. The legacy fallback does not apply in this case since
-API key isolation is a new feature with no pre-existing files.
+A keyed request uses `{dir}/{api_key_hash}/{discussion_id}/{file_name}.json`. It skips the unkeyed
+flat-file fallback. If the configured discussion folder is absent, a legacy discussion folder under
+the same key hash can still be used.
 
 -----
 
@@ -363,8 +365,8 @@ Log redaction activates when either of the following is true:
 - **Explicit redaction**: `redactLogOutput: true` in the user config. This activates redaction for all requests,
   regardless of whether an API key is present or encryption is enabled.
 
-When active, all logging statements that could contain user content are automatically redacted. This prevents
-prompts, LLM responses, and payload data from appearing in terminal output or log files.
+Redaction applies to request diagnostics routed through the sensitive logging helpers. Independent loggers,
+startup output and custom scripts that bypass these helpers can still expose content.
 
 ### Key Files
 
@@ -410,7 +412,7 @@ greenlet-local, so each greenlet has its own context.
 
 ### What Is Redacted
 
-All log statements that could contain user text have been converted to use the sensitive logging helpers:
+The sensitive logging helpers cover these built-in request diagnostics:
 
 - **Formatted prompts**: The full conversation text logged before each LLM call (in `base_chat_completions_handler`,
   `base_completions_handler`, `ollama_chat_api_handler`).
@@ -609,8 +611,9 @@ The sensitive logging tests (`test_sensitive_logging_utils.py`) cover:
 
 ### Extension diagnostics and atomic writes
 
-CurlCommand omits command arguments from diagnostics even when content redaction is disabled. Its errors, the shipped
-MCP helper chain, and built-in web/wiki/research tool diagnostics use get_sensitive_logger. The adapter routes all
+CurlCommand reports timeouts and nonzero exit codes without copying the command or stderr into the exception.
+A workflow can still expose selected output through later nodes. CurlCommand and the built-in web and wiki tools
+use `get_sensitive_logger` for diagnostics. The adapter routes all
 levels through the current request redaction context. Redacted exception calls suppress exception and stack details
 as well as the message. Custom Python modules must use the same helpers for request-sensitive diagnostics.
 

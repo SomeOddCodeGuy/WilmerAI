@@ -1,4 +1,5 @@
-# /Middleware/llmapis/llm_api.py
+# Middleware/llmapis/llm_api.py
+"""Select LLM handlers and apply endpoint settings, concurrency limits and failover rules."""
 
 import ipaddress
 import json
@@ -11,6 +12,8 @@ from urllib.parse import urlsplit
 
 from Middleware.common import instance_global_variables
 from Middleware.common.constants import EMBEDDING_API_TYPES
+from Middleware.exceptions.invalid_llm_response_error import InvalidLlmResponseError
+from Middleware.llmapis.handlers.base.base_chat_completions_handler import BaseChatCompletionsHandler
 from Middleware.llmapis.handlers.base.base_llm_api_handler import LlmApiHandler
 from Middleware.llmapis.handlers.impl.claude_api_handler import ClaudeApiHandler
 from Middleware.llmapis.handlers.impl.koboldcpp_api_handler import KoboldCppApiHandler
@@ -19,6 +22,8 @@ from Middleware.llmapis.handlers.impl.ollama_generate_api_handler import OllamaG
 from Middleware.llmapis.handlers.impl.openai_api_handler import OpenAiApiHandler
 from Middleware.llmapis.handlers.impl.openai_completions_api_handler import OpenAiCompletionsApiHandler
 from Middleware.llmapis.sampler_translation import deep_merge, translate
+from Middleware.models.generated_text import FilteredText
+from Middleware.utilities.recovery_utils import report_degradation
 from Middleware.utilities.config_utils import (
     get_openai_preset_path,
     get_endpoint_config,
@@ -96,8 +101,8 @@ def _classify_backup_host(url: str) -> str:
     backup is:
 
     - 'local'   : loopback / RFC1918-private / link-local, or localhost; or a hostname
-                  that resolves entirely to such addresses. Failing over here keeps the
-                  prompt on the machine or local network.
+                  that resolves entirely to such addresses. This classification does
+                  not cover subsequent redirects or forwarding by the backend.
     - 'remote'  : a public IP literal, or a hostname that resolves to any public
                   address. Off-machine, so it is gated by allowRemoteBackup.
     - 'unknown' : a hostname that cannot be resolved (e.g. a transient DNS failure).
@@ -174,6 +179,7 @@ class LlmApiService:
         """
         self.max_tokens = max_tokens
         self.endpoint_file = get_endpoint_config(endpoint)
+        self.response_config = self.endpoint_file
         self.api_type_config = get_api_type_config(self.endpoint_file.get("apiTypeConfigFileName", ""))
         llm_type = self.api_type_config["type"]
         # Fail fast, before preset resolution, so a misconfigured node produces a
@@ -357,10 +363,8 @@ class LlmApiService:
                 f"Check the backupEndpointName settings on each endpoint."
             )
 
-        # Egress guard (safe-by-default). Failover ships the whole conversation/prompt
-        # to the backup's host. A backup at a public IP is certainly off-machine, so it
-        # is blocked unless the backup endpoint opts in with allowRemoteBackup; a backup
-        # at a hostname can't be classified without DNS, so it is allowed but logged.
+        # A backup can receive the full prompt. Public addresses require opt-in.
+        # Unresolved hosts are allowed with a warning to accommodate temporary DNS failures.
         backup_config = get_endpoint_config(self._backup_endpoint_name)
         backup_url = backup_config.get("endpoint", "")
         host_class = _classify_backup_host(backup_url)
@@ -396,6 +400,7 @@ class LlmApiService:
             tools: Optional[List[Dict[str, Any]]] = None,
             tool_choice: Optional[Any] = None,
             structured_output_schema: Optional[Dict[str, Any]] = None,
+            *, _filtered: bool = False,
     ) -> Union[Generator[Dict[str, Any], None, None], str, Dict[str, Any]]:
         """
         Sends a prompt or conversation to the LLM and returns the raw response.
@@ -419,15 +424,57 @@ class LlmApiService:
             structured_output_schema (Optional[Dict[str, Any]]): JSON schema to
                 constrain the response with, attached per the endpoint's ApiType
                 structuredOutput mechanism (ignored by handlers without one).
+            _filtered (bool): Internal flag carried through backups after a prohibited
+                call leaves a chat request without reply text.
 
         Returns:
-            Union[Generator[Dict[str, Any], None, None], str, Dict[str, Any]]: A generator
-            yielding raw data dictionaries if streaming, the complete raw response string
-            for text-only responses, or a dictionary with 'content', 'tool_calls', and
-            'finish_reason' keys when the response includes tool calls.
+            Union[Generator[Dict[str, Any], None, None], str, Dict[str, Any]]: A stream
+            of token and finish_reason events, text, or a dictionary with content,
+            tool_calls and finish_reason for allowed calls. Cancellation stops streaming
+            or returns empty text. A limit yields a terminal reason or buffered CappedText.
+            With tool_choice "none", a prohibited call without visible text can use a
+            compatible chat backup before any output. Otherwise it ends with content_filter in a stream
+            or empty FilteredText in a buffered reply.
         """
+        filtered = _filtered
+
+        def handle_filtered_reply(can_fail_over: bool) -> None:
+            """Recover an unsolicited call-only reply or report its omission.
+
+            Args:
+                can_fail_over (bool): Whether no output has been sent yet.
+
+            Raises:
+                InvalidLlmResponseError: A configured backup can still answer.
+            """
+            nonlocal filtered
+            filtered = True
+            if can_fail_over and self._has_backup:
+                raise InvalidLlmResponseError("Provider returned only a prohibited tool call.")
+            report_degradation("Tool filtering", "The provider returned only a prohibited tool call. "
+                               "No reply text was available. Check the endpoint tool settings.")
+
+        def backup_for_request():
+            """Keep chat-only filtered requests away from prompt-only handlers.
+
+            Returns:
+                LlmApiService | None: Backup service, or None for an incompatible filtered request.
+            """
+            backup = self._build_backup_service()
+            if filtered and conversation and not prompt and not isinstance(backup._api_handler, BaseChatCompletionsHandler):
+                backup.close()
+                handle_filtered_reply(False)
+                return None
+            if tool_choice == "none":
+                backup.response_config = self.response_config
+            if filtered:
+                delegate_kwargs["_filtered"] = True
+            return backup
+
         self.is_busy_flag = True
         try:
+            if tool_choice == "none":
+                self._api_handler.response_config = self.response_config
             endpoint_supports_images = self.endpoint_file.get("backendSupportsImages", True)
             effective_llm_takes_images = llm_takes_images and endpoint_supports_images
             if llm_takes_images and not endpoint_supports_images:
@@ -490,12 +537,19 @@ class LlmApiService:
 
             if self.stream:
                 def stream_wrapper() -> Generator[Dict[str, Any], None, None]:
+                    """Release the endpoint slot before failover and when the stream closes.
+
+                    Yields:
+                        Dict[str, Any]: Token and finish events from the selected endpoint.
+                    """
                     first_token_yielded = False
                     gate_held = False
                     try:
                         gate_held = _acquire_endpoint_gate()
                         try:
                             for chunk in self._api_handler.handle_streaming(**call_kwargs):
+                                if isinstance(chunk, dict) and isinstance(chunk.get("token"), FilteredText):
+                                    handle_filtered_reply(not first_token_yielded)
                                 first_token_yielded = True
                                 yield chunk
                         except Exception as e:
@@ -506,17 +560,20 @@ class LlmApiService:
                                     _release_endpoint_gate(True)
                                     gate_held = False
                                 logger.warning(
-                                    "Failover: '%s' failed before emitting any tokens (%s: %s). "
+                                    "Failover: '%s' failed before emitting any tokens (%s). "
                                     "Switching to backup '%s'.",
-                                    self._endpoint_name, type(e).__name__, e, self._backup_endpoint_name,
+                                    self._endpoint_name, type(e).__name__, self._backup_endpoint_name,
                                 )
-                                backup_service = self._build_backup_service()
+                                backup_service = backup_for_request()
+                                if backup_service is None:
+                                    yield {"token": FilteredText(""), "finish_reason": "content_filter"}
+                                    return
                                 yield from backup_service.get_response_from_llm(**delegate_kwargs)
                                 return
                             if first_token_yielded and self._has_backup:
                                 logger.error(
                                     "Stream failed after tokens were emitted; cannot fail over to '%s': %s",
-                                    self._backup_endpoint_name, e,
+                                    self._backup_endpoint_name, type(e).__name__,
                                 )
                             raise
                     finally:
@@ -532,6 +589,8 @@ class LlmApiService:
                     gate_held = _acquire_endpoint_gate()
                     try:
                         response = self._api_handler.handle_non_streaming(**call_kwargs)
+                        if isinstance(response, FilteredText):
+                            handle_filtered_reply(True)
                         return response
                     except Exception as e:
                         if self._has_backup:
@@ -541,12 +600,14 @@ class LlmApiService:
                                 _release_endpoint_gate(True)
                                 gate_held = False
                             logger.warning(
-                                "Failover: '%s' failed (%s: %s). Switching to backup '%s'.",
-                                self._endpoint_name, type(e).__name__, e, self._backup_endpoint_name,
+                                "Failover: '%s' failed (%s). Switching to backup '%s'.",
+                                self._endpoint_name, type(e).__name__, self._backup_endpoint_name,
                             )
                             self.is_busy_flag = False
                             self.close()
-                            backup_service = self._build_backup_service()
+                            backup_service = backup_for_request()
+                            if backup_service is None:
+                                return FilteredText("")
                             return backup_service.get_response_from_llm(**delegate_kwargs)
                         raise
                 finally:
@@ -562,7 +623,7 @@ class LlmApiService:
                         self.close()
         except Exception as e:
             self.is_busy_flag = False
-            logger.exception("Exception in get_response_from_llm: %s", e)
+            logger.error("Provider request failed (%s).", type(e).__name__)
             raise
 
     def close(self):

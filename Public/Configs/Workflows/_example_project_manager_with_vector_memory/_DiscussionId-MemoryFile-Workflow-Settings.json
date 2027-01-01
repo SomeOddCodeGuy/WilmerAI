@@ -1,0 +1,9 @@
+{
+  "lookbackStartTurn": 1,
+  "useVectorForQualityMemory": true,
+  "vectorMemoryMaxMessagesBetweenChunks": 4,
+  "vectorMemoryChunkEstimatedTokenSize": 1000,
+  "vectorMemoryWorkflowName": "Extract_Project_Facts",
+  "useStateDocument": true,
+  "stateDocumentWorkflowName": "Update_Project_Status"
+}

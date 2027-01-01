@@ -2,8 +2,8 @@
   "RespondingModel": "Fast-Reasoning-Endpoint",
   "RespondingPreset": "Fast-Reasoning-Endpoint",
   "RespondingResponseTokenSize": 12000,
-  "MinMessagesToSendRespondingLLM": 10,
-  "MaxTokensToSendRespondingLLM": 15000,
+  "MinMessagesToSendRespondingLLM": 0,
+  "MaxTokensToSendRespondingLLM": 24000,
   "nodes": [
     {
       "displayOnlyComment": "Meant for your small and fast general reasoning capable llm",

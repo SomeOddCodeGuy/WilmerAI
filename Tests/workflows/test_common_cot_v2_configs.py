@@ -38,9 +38,7 @@ def test_v2_cot_workflows_keep_tool_execution_on_the_responder(filename):
 
     assert [node for node in nodes if node.get("allowTools")] == [responder]
     assert reasoner.get("allowTools", False) is False
-    assert reasoner["appendNativeToolExchange"] is True
     assert responder["allowTools"] is True
-    assert responder["appendNativeToolExchange"] is True
 
 
 @pytest.mark.parametrize("filename", V2_WORKFLOWS)
@@ -50,11 +48,14 @@ def test_v2_cot_workflows_preserve_tool_provenance_in_both_llm_nodes(filename):
     responder = next(node for node in nodes if node.get("title") == "Responding Agent")
 
     for node in (reasoner, responder):
-        assert node["includeToolCallsInConversation"] is True
-        assert node["addUserAssistantTags"] is False
+        assert node["toolHistoryMode"] == "variables"
+        assert node["serializeConversation"] is True
+        assert not node.get("appendNativeToolExchange")
+        assert "{tool_call_results}" in node["prompt"]
+        assert "{chat_user_prompt_conversation}" in node["prompt"]
 
     assert "Tool definitions, schemas, and catalogs describe capabilities" in responder["prompt"]
-    assert "Do not repeat a tool call unless" in responder["prompt"]
+    assert "Report success only when a matching result supports it" in responder["prompt"]
 
 
 @pytest.mark.parametrize(("filename", "reasoning_output"), V2_REASONING_OUTPUT_VARIABLES)

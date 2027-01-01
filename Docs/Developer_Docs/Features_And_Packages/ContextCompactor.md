@@ -93,24 +93,23 @@ The `handle(context)` method follows this sequence:
 2. **Validate discussion ID**: Returns early with an empty string if `context.discussion_id` is `None`.
 
 3. **Apply lookback**: Slices `context.messages` to exclude the last `lookbackStartTurn` messages from the working
-   set. This prevents recent, potentially incomplete exchanges from being summarized. The slice only applies when
-   `len(messages) > lookbackStartTurn`; conversations at or below that length are processed in full (benign: they
-   produce an empty Old window under default token budgets, and the behavior is pinned by
-   `test_lookback_exceeding_message_count_uses_all_messages`). If fewer than 2 messages remain
-   after the trim, returns cached output (or empty string).
+   set when `len(messages) > lookbackStartTurn`. Shorter conversations use all available messages.
 
-4. **Calculate boundaries**: Calls `_calculate_boundaries()` to determine the token-based window indices that divide the
+4. **Load existing state**: Acquire a process-local lock for the discussion and API key namespace
+   before loading Old and Oldest. If the lock is busy, return existing summaries without waiting.
+   The holder keeps the lock through the trigger check, generation and saves. On a storage I/O
+   error or with fewer than two working messages, return any readable section.
+
+5. **Calculate boundaries**: Calls `_calculate_boundaries()` to determine the token-based window indices that divide the
    working messages into Recent, Old, and Oldest sections.
-
-5. **Load existing state**: Reads the persisted Old and Oldest section files via `_load_state()`.
 
 6. **Check triggers**: Calls `_should_compact()` to determine whether a compaction cycle should run and whether the
    boundary has shifted. If no compaction is needed, returns cached output.
 
-7. **Run compaction**: Calls `_run_compaction()`, which makes up to 3 LLM calls depending on whether the boundary
-   shifted.
+7. **Run compaction**: Calls `_run_compaction()`, which makes one LLM call for Old and two more if
+   there are messages to incorporate into Oldest.
 
-8. **Return output**: Calls `_return_cached_output()` to read the now-updated state files and return formatted output.
+8. **Return output**: Calls `_return_cached_output()` to read and format the saved summaries before releasing the lock.
 
 -----
 
@@ -120,11 +119,11 @@ The `_calculate_boundaries()` method determines which messages belong to which s
 of the working message list:
 
 1. **Recent window**: Starting from the last message, accumulates token counts (via `rough_estimate_token_length()`)
-   until the `recentContextTokens` budget is exceeded. The index where this happens becomes `recent_start_idx`.
+   until the next message would exceed `recentContextTokens`. Set `recent_start_idx` just after that message.
    Messages from `recent_start_idx` to the end are in the Recent section.
 
 2. **Old window**: Continuing backwards from `recent_start_idx - 1`, accumulates token counts until the
-   `oldContextTokens` budget is exceeded. The index where this happens becomes `old_start_idx`. Messages from
+   next message would exceed `oldContextTokens`. Set `old_start_idx` just after that message. Messages from
    `old_start_idx` to `recent_start_idx - 1` are in the Old section.
 
 3. **Oldest territory**: Everything before `old_start_idx` falls into Oldest territory.
@@ -148,25 +147,32 @@ The method returns a dictionary:
 The `_should_compact()` method returns a tuple of `(should_compact: bool, has_boundary_shifted: bool)`. It evaluates
 these conditions in order:
 
-1. **Empty Old window**: If `old_start_idx >= recent_start_idx`, the conversation is too short to have an Old section.
-   Returns `(False, False)`.
+1. An **empty Old window** (`old_start_idx >= recent_start_idx`) makes the method return `(False, False)`.
+   This happens when all working messages fit in Recent or the first message considered for Old exceeds
+   `oldContextTokens` on its own.
 
 2. **First run**: If no existing Old state is loaded (empty list), this is the first compaction. Returns
    `(True, False)`. Note that `has_boundary_shifted` is `False` on first run because there is no previous boundary to
    have shifted from.
 
 3. **Boundary shifted**: Compares the stored hash of the old boundary message (from the `__boundary__` marker in the Old
-   state file) against the hash of the current message at `old_start_idx`. If they differ, the window has moved and
-   messages have shifted from Old into Oldest territory. Returns `(True, True)`.
+   state file) against the hash of the current message at `old_start_idx`. A mismatch returns `(True, True)`.
 
 4. **Content changed**: Compares the stored hash of the recent boundary message (from the first entry in the Old state
-   file) against the hash of the current message at `recent_start_idx - 1`. If they differ, the content of the Old
-   window has changed (new messages entered the Old window from the Recent side). Returns `(True, False)`.
+   file) against the hash of the current message at `recent_start_idx - 1`. A mismatch returns `(True, False)`.
 
 5. **No changes**: Returns `(False, False)`.
 
-When `has_boundary_shifted` is `True`, all 3 LLM calls run during compaction. Otherwise, only Call 1 (Old section
-regeneration) runs.
+The handler sizes and matches window boundaries using the historical bookmark text for grouped
+tool results. Prompts use the current factual count. The handler generates all required summaries
+before writing either section. On `OSError` or `InvalidLlmResponseError` during generation,
+blank text, a recognized source copy or an output limit, the node returns any readable cached
+sections and leaves the previous boundaries available for a later attempt.
+The boundary checks compare the two ends
+of the Old window. An edit inside the window can go unnoticed if those messages stay unchanged.
+When both sections change, the handler saves Oldest first and the Old boundary last. A storage
+I/O error leaves work eligible for a later attempt. If only Oldest was saved, its indexed
+boundary identifies which messages have already been folded into the rolling summary.
 
 -----
 
@@ -184,17 +190,18 @@ Uses `oldSectionSystemPrompt` and `oldSectionPrompt` from settings.
 
 ### Call 2: `_generate_neutral_summary()`
 
-Runs only when `has_boundary_shifted` is `True` and `old_start_idx > 0`. Generates a neutral (non-topic-biased) summary
-of the messages that newly shifted from Old into Oldest territory. The handler locates the previous Old boundary position
-by searching the messages for a content hash matching the stored boundary hash from the old state file. Only messages
-between the previous boundary position and the current `old_start_idx` are sent to the LLM, not all pre-Old messages.
+Runs when there are messages to add to Oldest, including on the first run of a long conversation.
+Generates a neutral summary of those messages. The handler uses the indexed boundary in Oldest when available,
+falling back to the Old marker for earlier files. It verifies the content hash at the saved index
+and searches for the hash if the conversation moved. Only the messages from that boundary up to
+`old_start_idx` are sent to this call.
 
 Uses `neutralSummarySystemPrompt` and `neutralSummaryPrompt` from settings. The prompt receives the shifted messages via
 `[MESSAGES_TO_SUMMARIZE]` placeholder.
 
 ### Call 3: `_update_oldest_section()`
 
-Runs only when Call 2 runs. Incorporates the neutral summary from Call 2 into the existing Oldest rolling summary. If no
+Runs when Call 2 produces a summary. Incorporates the neutral summary from Call 2 into the existing Oldest rolling summary. If no
 existing Oldest summary exists, the prompt receives an empty string for the existing summary.
 
 Uses `oldestUpdateSystemPrompt` and `oldestUpdatePrompt` from settings. The prompt receives the existing summary via
@@ -216,11 +223,13 @@ Both paths pass `llm_takes_images=False` and `request_id=context.request_id`.
 
 ## 8\. File Storage Format
 
-Two files are persisted per discussion, following the existing `_chat_summary.json` pattern used by
-`read_chunks_with_hashes` / `update_chunks_with_hashes`. Files are written with `mode="overwrite"`, meaning the entire
-file is replaced on each save.
+The compactor stores up to two files in the discussion folder. Under the selected discussions root, the
+folder is `{id}/` or `{api_key_hash}/{id}/` for a keyed discussion. If an unkeyed discussion lacks the nested
+file, `get_discussion_file_path()` also checks for the legacy flat file named `{id}_{file_name}.json`.
+`read_chunks_with_hashes` reads the entries and `update_chunks_with_hashes` replaces each saved file in
+`overwrite` mode. A missing or blank discussion ID skips compaction and cached state lookup.
 
-### Old Section File (`{id}_context_compactor_old.json`)
+### Old Section File (`context_compactor_old.json`)
 
 ```json
 [
@@ -238,21 +247,23 @@ at that index. This format is used for boundary-shift detection. On load, the co
 extract the index directly; if no `:` is found (legacy entries), it falls back to scanning the conversation for a
 content match.
 
-### Oldest Section File (`{id}_context_compactor_oldest.json`)
+### Oldest Section File (`context_compactor_oldest.json`)
 
 ```json
 [
-  {"text_block": "The rolling neutral summary text...", "hash": "<hash of earliest message>"}
+  {"text_block": "The rolling neutral summary text...", "hash": "<index>:<hash of first message in Old>"}
 ]
 ```
 
-A single entry containing the rolling neutral summary. Its hash is the SHA-256 of the content of `messages[0]`.
+This single entry records the same boundary as the Old marker when the rolling summary advances.
+Older files contain only the hash of the earliest message. Their summary remains usable, and the
+handler reads progress from Old until it next updates Oldest.
 
 -----
 
 ## 9\. Output Format
 
-The `_return_cached_output()` method reads both state files and delegates to `_format_output()`, which returns an
+The `_return_cached_output()` method reads both state files and calls `_format_cached_output()` to build an
 XML-tagged string:
 
 ```xml
@@ -315,7 +326,7 @@ alternating user/assistant messages with controllable token sizes).
 | `TestCalculateBoundaries` | Boundary calculation: all-recent, two-section split, three-section split, empty messages. |
 | `TestShouldCompact` | Trigger conditions: first run, empty Old window, boundary shifted, recent hash changed, no changes. |
 | `TestHandle` | Integration of the full `handle()` method: no settings, no discussion ID, short conversation, first compaction, cached return. |
-| `TestRunCompaction` | LLM call counts: without boundary shift (1 call), with boundary shift (3 calls), shift with no oldest messages (1 call). |
+| `TestRunCompaction` | One call for Old alone, three for a full update including Oldest. |
 | `TestGenerateOldSection` | Placeholder replacement for `[MESSAGES_TO_SUMMARIZE]` and `[RECENT_MESSAGES]`. |
 | `TestGenerateNeutralSummary` | Placeholder replacement for `[MESSAGES_TO_SUMMARIZE]`. |
 | `TestUpdateOldestSection` | Placeholder replacement for `[EXISTING_SUMMARY]` and `[NEW_CONTENT]`. |
@@ -334,11 +345,11 @@ alternating user/assistant messages with controllable token sizes).
 The Context Compactor and the memory system (`QualityMemory`, `RecentMemory`, `FullChatSummary`, etc.) are independent
 features. They do not share state or files. Key differences:
 
-- **Memory system**: Creates discrete memory chunks appended to a ledger (`_memories.json`), plus a rolling chat
-  summary (`_chat_summary.json`). Uses `SlowButQualityRAGTool` for creation and `MemoryService` for retrieval. Routed
+- **Memory system**: Creates discrete memory chunks appended to a ledger (`memories.json`), plus a rolling chat
+  summary (`chat_summary.json`). Uses `SlowButQualityRAGTool` for creation and `MemoryService` for retrieval. Routed
   through `MemoryNodeHandler`.
-- **Context Compactor**: Creates two rolling summaries (`_context_compactor_old.json` and
-  `_context_compactor_oldest.json`). Manages everything internally within a single handler class. Registered directly
+- **Context Compactor**: Creates up to two rolling summaries (`context_compactor_old.json` and
+  `context_compactor_oldest.json`). Manages everything internally within a single handler class. Registered directly
   in `WorkflowManager`.
 
 Both can coexist in the same workflow. The Context Compactor does not read from or write to memory files, and the memory
@@ -356,9 +367,9 @@ approaches. The method must return a dict with `recent_start_idx` and `old_start
 
 ### Add or Change Trigger Conditions
 
-Modify `_should_compact()`. The method returns `(should_compact, has_boundary_shifted)`. Additional triggers could
-include time-based thresholds, token-count thresholds on the Old window content, or external signals. The
-`has_boundary_shifted` flag controls whether Calls 2 and 3 run.
+Modify `_should_compact()`. The method returns `(should_compact, has_boundary_shifted)`. The second flag
+reports a change in the Old boundary hash. After Call 1 succeeds, `_run_compaction()` checks for messages
+to add to Oldest, including on the first run. A nonempty slice triggers Call 2. Its summary feeds Call 3.
 
 ### Change Summarization Behavior
 

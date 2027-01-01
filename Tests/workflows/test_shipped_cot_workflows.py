@@ -10,7 +10,6 @@ from unittest.mock import Mock
 import pytest
 
 from Middleware.services.llm_dispatch_service import LLMDispatchService
-from Middleware.utilities.hashing_utils import hash_message_with_images
 from Middleware.workflows.handlers.impl import specialized_node_handler as image_nodes
 from Middleware.workflows.managers import workflow_variable_manager as variables
 from Middleware.workflows.models.execution_context import ExecutionContext
@@ -89,20 +88,19 @@ def test_responder_retains_original_request(filename, chat_api, tool_followup, v
     assert earlier_request in payload
 
 
-@pytest.mark.parametrize("long_history", [False, True])
-def test_vision_descriptions_follow_conversation_budget(variable_service, monkeypatch, long_history):
+@pytest.mark.parametrize("keep_attachment", [False, True])
+def test_vision_descriptions_follow_conversation_budget(variable_service, monkeypatch, keep_attachment):
     configs = json.loads((COMMON / "General_With_Vision_DiscussionId_CoT_v2.json").read_text())
     description = "IMAGE_DESCRIPTION_2846"
-    image_message = {"role": "user", "content": "Describe this image.", "images": ["mock-image"]}
-    cache = {hash_message_with_images(image_message): description}
+    messages = [{"role": "user" if i % 2 else "assistant", "content": f"Line {i}."} for i in range(1, 41)]
+    for message in messages[-12:]:
+        message["content"] += " later" * 100
+    messages[4]["images"] = ["mock-image"]
+    cache = {}
     monkeypatch.setattr(image_nodes, "get_discussion_vision_responses_file_path", lambda *a, **kw: "mock-cache")
-    monkeypatch.setattr(image_nodes, "read_vision_responses", lambda *a, **kw: cache)
-    writer = Mock()
+    monkeypatch.setattr(image_nodes, "read_vision_responses", lambda *a, **kw: cache.copy())
+    writer = Mock(side_effect=lambda path, data, **kw: cache.update(data))
     monkeypatch.setattr(image_nodes, "write_vision_responses", writer)
-    messages = [deepcopy(image_message)]
-    if long_history:
-        messages.extend({"role": "user" if i % 2 == 0 else "assistant", "content": "later " * 1000}
-                        for i in range(12))
     llm = Mock(endpoint_file={"maxContextTokenSize": 32786}, max_tokens=8096)
     handler = SimpleNamespace(llm=llm, takes_message_collection=True, prompt_template_file_name="_chatonly")
     context = ExecutionContext(
@@ -110,11 +108,21 @@ def test_vision_descriptions_follow_conversation_budget(variable_service, monkey
         config=configs[0], messages=messages, stream=False, llm_handler=handler,
         workflow_variable_service=variable_service,
     )
+    monkeypatch.setattr(image_nodes, "LockingService", Mock)
     image_handler = image_nodes.SpecializedNodeHandler(workflow_manager=Mock(), workflow_variable_service=variable_service)
-    output = image_handler.handle_image_processor_node(context)
-    assert output == description
-    assert sum(description in m.get("content", "") for m in messages) == 1
-    writer.assert_not_called()
+    with monkeypatch.context() as vision:
+        dispatch = Mock(return_value=description)
+        vision.setattr(LLMDispatchService, "dispatch", dispatch)
+        first = replace(context, messages=deepcopy(messages[:5]))
+        assert image_handler.handle_image_processor_node(first) == description
+        if not keep_attachment:
+            del messages[4]["images"]
+        output = image_handler.handle_image_processor_node(context)
+        assert output == description
+        assert messages[5] == {"role": "user", "content": description}
+        assert sum(description in m["content"] for m in messages) == 1
+        dispatch.assert_called_once()
+        writer.assert_called_once()
     llm.get_response_from_llm.assert_not_called()
 
     for node in configs[1:]:
@@ -123,11 +131,14 @@ def test_vision_descriptions_follow_conversation_budget(variable_service, monkey
         next_context = replace(context, config=config, agent_outputs={
             "agent1Output": output, "agent2Output": "Answer the latest request."
         })
-        selected_conversation = variable_service.apply_variables("{chat_user_prompt_min_n_max_tokens}", next_context)
         LLMDispatchService.dispatch(next_context)
         payload = llm.get_response_from_llm.call_args.kwargs["conversation"][1]["content"]
-        if long_history:
-            assert description not in selected_conversation
-            assert description not in payload
-        else:
-            assert payload.count(description) == 1
+        assert f"Line 5.</message>\n  <attached_image_description>{description}</attached_image_description>" in payload
+        assert payload.count(description) == 1
+
+        config["maxEstimatedTokensInVariable"] = 500
+        selected = variable_service.apply_variables("{chat_user_prompt_min_n_max_tokens}", next_context)
+        LLMDispatchService.dispatch(next_context)
+        trimmed = llm.get_response_from_llm.call_args.kwargs["conversation"][1]["content"]
+        assert "Line 40." in trimmed and "Line 5." not in trimmed
+        assert description not in selected and description not in trimmed

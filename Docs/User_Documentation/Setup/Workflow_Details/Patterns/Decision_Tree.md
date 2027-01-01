@@ -40,8 +40,8 @@ first decider picks a family of work, the next one picks the specific job.
   against the branch keys case-insensitively, so the decider's raw output feeds it directly. Tell the decider, in both
   its system prompt and its prompt, to respond with only one of the allowed words.
 - **Malformed answers fall through to the fallback.** If the decider ever emits something outside the set, no branch
-  matches and the node takes its fallback. Make the fallback the *safe* action and a bad answer costs you one skipped
-  turn, never a wrong branch. Note that a fallback is mandatory: with no match, no `"Default"` workflow, and no
+  matches and the node takes its fallback. Choose a fallback without side effects. A valid but incorrect
+  answer can still select the wrong branch. Note that a fallback is mandatory: with no match, no `"Default"` workflow, and no
   `UseDefaultContentInsteadOfWorkflow`, the node errors at runtime. For a no-op fallback, set
   `"UseDefaultContentInsteadOfWorkflow": ""`.
 - **"Nothing to do" and "bad answer" can share a branch.** If one of the decider's answers means "do nothing" (`NONE`
@@ -121,5 +121,5 @@ on, in the order listed.
 ## A common specialization
 
 When every branch of the tree should end by returning the same file (update it, or pass it through untouched), use
-[The Decision Tree to Return a File](Decision_Tree_To_Return_File.md), which adds the load/save plumbing and the
-no-drift guarantees around this shape.
+[The Decision Tree to Return a File](Decision_Tree_To_Return_File.md), which shows how to skip the save when
+the decider requests no change.

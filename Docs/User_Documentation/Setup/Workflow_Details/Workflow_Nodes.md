@@ -8,7 +8,7 @@ each node.
 
 ### **Core LLM Interaction: The `Standard` Node**
 
-The **`Standard` Node** (also referred to as `Conversational`) is the fundamental building block for all direct
+The **`Standard` Node** is the fundamental building block for all direct
 interactions with a Large Language Model (LLM). Its primary purpose is to assemble a prompt from various sources of
 context (conversation history, previous node outputs, static text), send it to a specified LLM backend, and process the
 response.
@@ -43,8 +43,13 @@ response.
 | **`acceptImages`**                          | Boolean | No       | `false`    | If `true`, images attached to conversation messages are preserved and sent to the LLM backend. The endpoint must support vision/multimodal input. An endpoint with `backendSupportsImages: false` overrides this setting and receives a text-only request. When `false`, images are stripped. If `true` but no images are present, the node behaves as a normal text request. |
 | **`maxImagesToSend`**                       | Integer | No       | `0`        | Only relevant when `acceptImages` is `true`. Limits the number of images sent to the backend, keeping the most recent. `0` means no limit. **Supports LIMITED variables like endpointName.** |
 | **`allowTools`**                            | Boolean | No       | `false`    | If `true`, tool definitions from the frontend request are forwarded to the LLM when this node executes. Tool call responses from the LLM are passed back to the frontend. Should typically only be enabled on the responding node. See [Tool Call Passthrough](Workflow_Features.md#tool-call-passthrough). |
-| **`appendNativeToolExchange`**              | Boolean | No       | `false`    | Authored-prompt nodes only. Delivers the conversation's trailing tool exchange (the assistant `tool_calls` turn the frontend just executed plus its `role: "tool"` results) as native messages after the authored prompt, excluding it from the text transcript, so the model generates from the standard post-tool-result position. Required for reliable multi-round tool loops through authored-prompt responders. It is independent of `allowTools`, so an internal planner can enable native history delivery while keeping tool definitions disabled. Inert on collection-mode nodes, on completions backends, and on endpoints declaring `backendSupportsToolTurns: false`. See [Delivering the Live Tool Exchange Natively](Workflow_Features.md#delivering-the-live-tool-exchange-natively-appendnativetoolexchange). |
-| **`lowercaseToolCallFunctionNames`**        | Boolean | No       | `false`    | If `true`, tool call function names in LLM responses are lowercased before being sent to the frontend. Fixes local models that produce capitalized names (e.g., `Glob` instead of `glob`). Works for both streaming and non-streaming. See [Lowercasing Tool Call Function Names](Workflow_Features.md#lowercasing-tool-call-function-names). |
+| `toolHistoryMode` | String | No | `legacy` | Set to `variables` with a nonempty authored prompt to use XML history. Suppresses native tool appending. |
+| `serializeConversation` | Boolean | No | `false` | Required as `true` in variables mode. |
+| `maxMessagesInConversation` | Integer | No | Unset | Optional positive source-position limit for XML history. The latest user request has priority. |
+| `toolHistoryWindow` | Object | No | Last user turn | Use `{"mode":"last_n_user_messages","count":2}` for the latest two user turns. Set `"count": 0` inside this object to omit tool records. |
+| `maxEstimatedToolHistoryTokens` | Integer | No | `16000` | Estimated cap on linked tool records. Zero omits them. |
+| **`appendNativeToolExchange`**              | Boolean | No       | `false`    | In legacy mode, moves the trailing assistant tool call and its results out of the text transcript and appends them as native messages after the authored prompt. Works independently of `allowTools`. Ignored in variables mode, on collection-mode nodes, on text completions backends and on endpoints with `backendSupportsToolTurns: false`. See [Delivering the Live Tool Exchange Natively](Workflow_Features.md#delivering-the-live-tool-exchange-natively-appendnativetoolexchange). |
+| **`lowercaseToolCallFunctionNames`**        | Boolean | No       | `false`    | If `true`, tool names are lowercased unless the client pins a function with `tool_choice`. Fixes local models that produce capitalized names (e.g., `Glob` instead of `glob`). Works for both streaming and non-streaming. See [Lowercasing Tool Call Function Names](Workflow_Features.md#lowercasing-tool-call-function-names). |
 | **`structuredOutputFile`**                  | String  | No       | none       | Name of a JSON Schema file in `Public/Configs/StructuredOutputs/` that grammar-constrains this node's output (the backend must support constrained decoding; declared per API type). Enforcement depends on backend and schema support; downstream consumers should validate the returned JSON and required fields. Describe the desired structure in the prompt too; the model does not see the schema. See [Structured Output](Workflow_Features.md#structured-output-grammar-constrained-responses). |
 | **`mergeConsecutiveAssistantMessages`**     | Boolean | No       | `false`    | If `true`, consecutive assistant messages are merged into one before sending to the LLM. Only applies when `prompt` is empty. Tool-call sequences (assistant -> tool -> assistant) are not affected. See [Consecutive Assistant Message Normalization](Workflow_Features.md#consecutive-assistant-message-normalization). |
 | **`mergeConsecutiveAssistantMessagesDelimiter`** | String | No   | `"\n"`     | Delimiter for joined content when merging consecutive assistant messages. |
@@ -67,16 +72,16 @@ response.
 #### **Full Syntax Example**
 
 This example shows a non-responder "thinking" node that synthesizes information from previous nodes and the conversation
-history.
+history. Select the `_example_users` endpoint collection to use the embedded sampler settings shown here.
 
 ```json
 {
-  "title": "LLM Thinking Over to User Request",
+  "title": "Check project milestones",
   "type": "Standard",
-  "systemPrompt": "System Information: Today is {todays_date_pretty}. The user is {human_persona_name}.\n\n<your_profile>\n{agent3Output}\n</your_profile>\n\n<user_profile>\n{agent2Output}\n</user_profile>",
-  "prompt": "Please consider the most recent twenty messages of your online conversation with {human_persona_name}:\n\n<recent_conversation>\n{chat_user_prompt_last_twenty}\n</recent_conversation>\n\nPlease think carefully about all of this by answering the following questions:\n- A) How long has it been since the last message?\n- B) What did {human_persona_name} mean in their last message to you?\n- C) Carefully consider what the best way to respond might be.",
+  "systemPrompt": "Today is {current_day_of_week}, {todays_date_pretty}. The time is {current_time_12h}. {time_context_summary}\nProject plan:\n{agent2Output}\nProgress report:\n{agent3Output}",
+  "prompt": "Read the recent updates below.\n{chat_user_prompt_last_twenty}\nA) How much time passed between the last two updates, if timestamps are available?\nB) Which milestones changed?\nC) Draft a status report and flag any missing information.",
   "endpointName": "Thinker-Endpoint",
-  "preset": "Thinker-Preset",
+  "preset": "Thinker-Endpoint",
   "maxResponseSizeInTokens": 8000,
   "addUserTurnTemplate": true,
   "returnToUser": false,
@@ -90,6 +95,10 @@ history.
 When calling a child workflow via `CustomWorkflow`, you can pass dynamic values for `endpointName`, `preset`, and
 `maxResponseSizeInTokens` using `scoped_variables`. This allows the parent workflow to control which endpoint, preset,
 and response size the child uses.
+
+The following pair illustrates a custom child. Save the child node in a `nodes` array in
+`Public/Configs/Workflows/_common/General_Workflow_Replaceable_Endpoint.json` and substitute your own
+endpoint and preset names in the parent.
 
 **Parent Workflow (calls the child with dynamic config):**
 
@@ -259,13 +268,14 @@ must be passed in explicitly via `scoped_variables`.
 #### **Full Syntax Example**
 
 This example calls a reusable child workflow to perform a search and summarize the findings.
+Configure Offline Wikipedia and `Rag-Fast-Endpoint` before using it.
 
 ```json
 {
   "title": "Custom Wiki Search: Initial Search",
   "type": "CustomWorkflow",
   "workflowName": "Util_Workflow_Wiki_Search_And_Summarize",
-  "workflowUserFolderOverride": "_common",
+  "workflowUserFolderOverride": "_offline_wikipedia_researcher",
   "is_responder": false,
   "scoped_variables": [
     "{agent1Output}",
@@ -282,11 +292,9 @@ This example calls a reusable child workflow to perform a search and summarize t
 ### **Resumable History Processing: The `ConversationChunkProcessor` Node**
 
 The **`ConversationChunkProcessor` Node** runs a sub-workflow over the conversation in fixed-size chunks of messages,
-tracking how far it has processed with a per-node hash cursor. When a long conversation is resumed under a fresh
-discussion id, it walks the entire backlog in chunks and runs the sub-workflow on each one before the turn's response is
-produced, so a record built from the conversation (an event log, a per-persona tracker) is caught up from history rather
-than starting blind. It shares the `scoped_variables` mechanism of `CustomWorkflow`: the chunk is passed as
-`{agent1Input}` and any `scoped_variables` follow.
+tracking completed groups with a per-node cursor. The child receives each chunk as `{agent1Input}`,
+followed by any `scoped_variables`. Place `QualityMemory` before actions such as file writes in the child
+so a failed memory update can leave the group pending for a later request.
 
 Key properties: **`id`** (required, unique, names the cursor file), **`workflowName`** (the per-chunk sub-workflow),
 **`chunkSize`** (messages per chunk, default 10), **`lookbackMessages`** (freshest messages left unprocessed, default
@@ -409,10 +417,10 @@ This node extracts the "name" field from a JSON object returned by a previous LL
 
 **Example Input (from `agent1Output`):**
 ```json
-{"name": "Socg", "file": "Socg.txt"}
+{"name": "Example", "file": "Example.txt"}
 ```
 
-**Example Output:** `Socg`
+**Example Output:** `Example`
 
 -----
 
@@ -572,6 +580,9 @@ This node loads session-specific notes using the conversation's unique identifie
 
 ### **Utility: The `SaveCustomFile` Node**
 
+> **Experimental.** The default write replaces the target with plaintext. Use a trusted path and back up existing
+> files first. See [SaveCustomFile](Nodes/SaveCustomFile.md) for match and removal rules.
+
 The **`SaveCustomFile`** node writes string content to a local text file. This is useful for saving data generated
 during a workflow, such as an LLM's analysis, a conversation summary, or a report.
 
@@ -582,8 +593,9 @@ during a workflow, such as an LLM's analysis, a conversation summary, or a repor
 | **`type`**     | String | Yes      | N/A     | Must be `"SaveCustomFile"`.                                                                             |
 | **`title`**    | String | No       | `""`    | An optional, human-readable name for the node.                                                          |
 | **`filepath`** | String | Yes      | N/A     | The full path where the file will be saved. Use `{Discussion_Directory}` for discussion state; date and other workflow variables are also supported. |
-| **`content`**  | String | Yes      | N/A     | The string content to be written to the file. Supports variables.                                       |
-| **`mode`**     | String | No       | `overwrite` | Either `"overwrite"` (default, replaces the file) or `"append"` (adds `content` to the end, creating the file if missing). The write is atomic. |
+| **`content`**  | String | Except for `remove` and `trim` | N/A | The string content to write. Supports variables. |
+| **`find`**     | String | For `replace` and `remove` | N/A | Text to replace or to match when removing lines. |
+| **`mode`**     | String | No       | `overwrite` | `overwrite`, `append`, `replace`, `remove` or `trim`. Both `replace` and `remove` need `find` and affect all matches. |
 
 #### **Limitations and Key Usage Notes**
 
@@ -657,9 +669,8 @@ This node sends a pre-written message directly to the user as a final, streaming
 
 ### **Vision: The `ImageProcessor` Node**
 
-The **`ImageProcessor`** node is the bridge between user-provided images and text-based nodes. It calls a vision-capable
-LLM to generate text descriptions of images in the user's latest message. These descriptions are then made available to
-subsequent nodes.
+Without caching, **`ImageProcessor`** processes every image in the supplied conversation, including earlier turns
+and tool results. Each image can go to the configured vision endpoint. Later nodes can use the descriptions as text.
 
 #### **Properties**
 
@@ -672,7 +683,9 @@ subsequent nodes.
 | **`preset`**           | String  | Yes      | N/A     | The generation preset for the vision LLM. **Supports LIMITED variables like endpointName.**                       |
 | **`addAsUserMessage`** | Boolean | No       | `false` | If `true`, injects the aggregated image description into the conversation history as a new user message.          |
 | **`message`**          | String  | No       | N/A     | A template string for the injected message. **Must contain the `[IMAGE_BLOCK]` placeholder.** Supports variables. |
-| **`saveVisionResponsesToDiscussionId`** | Boolean | No | `false` | If `true` and a `discussion_id` is available, caches vision responses per-discussion to avoid redundant LLM calls. Changes `addAsUserMessage` to per-message injection. See the [ImageProcessor node docs](Nodes/Image_Processor.md) for details. |
+| **`saveVisionResponsesToDiscussionId`** | Boolean | No | `false` | With a nonblank discussion ID, cache complete descriptions by message and inject them per message if `addAsUserMessage` is enabled. See [vision response caching](Nodes/Image_Processor.md#vision-response-caching). |
+| **`maintenanceFailurePolicy`** | String | No | `"required"` | Set `"optional"` to continue with available captions after a vision request fails. |
+| **`visionScanMessageLimit`** | Integer | No | `20` | With caching active, limit new vision calls to this many recent messages. Saved descriptions can match older turns. |
 
 #### **Limitations and Key Usage Notes**
 
@@ -685,17 +698,16 @@ subsequent nodes.
 
 #### **Full Syntax Example**
 
-This node analyzes all user images and injects the description into the chat history for a subsequent text-only node to
-use.
+This node injects the combined descriptions into chat history for a subsequent text-only node.
 
 ```json
 {
-  "title": "Analyze and Describe All User Images",
+  "title": "Describe Conversation Images",
   "type": "ImageProcessor",
   "endpointName": "Vision-Endpoint",
-  "preset": "Vision-Preset",
+  "preset": "Vision-Endpoint",
   "addAsUserMessage": true,
-  "message": "[SYSTEM: An image analysis module has processed the user's recent image(s). The detailed description is below:\n\n[IMAGE_BLOCK]\n\nThis is now part of our conversation.]",
+  "message": "[SYSTEM: Image descriptions from the conversation follow.\n\n[IMAGE_BLOCK]]",
   "systemPrompt": "You are a world-class visual analysis AI. Describe the image in meticulous detail for a text-only assistant.",
   "prompt": "Based on our recent conversation:\n{chat_user_prompt_last_five}\n\nDescribe the image's contents in extreme detail. Transcribe any text you see."
 }
@@ -870,10 +882,10 @@ variable substitution.
   response encoding). For a clean text extraction from HTML, use `outputFormat: "html-stripped"`, which runs the body
   through a stdlib-only stripper (removing script/style/head/noscript/iframe content), or run the response through a
   `PythonModule` node for custom extraction.
-* **Privacy / SSRF.** This node makes outbound HTTP calls to the URLs you configure. It does not add a
-  project-specific User-Agent, cookies, telemetry, or hidden headers. Each selected client still sends its generic
-  defaults. Treat any `url` built from conversation-derived variables as untrusted input; see the
-  [WebFetch node doc](Nodes/WebFetch.md) for the address guards and transport-specific limitations.
+* **Privacy / SSRF.** The request starts at the configured URL after substitution. Enabled redirects
+  can reach other destinations. Requests can reuse server cookies on same-origin redirects within
+  one operation. Both transports send generic protocol headers. Treat URLs built from conversation
+  data as untrusted. See [WebFetch](Nodes/WebFetch.md) for address guards and credential handling.
 * **TLS.** HTTPS verification is on by default. Requests uses bundled `certifi` roots; curl uses the installed curl
   executable's normal trust store.
 
@@ -1015,7 +1027,7 @@ For detailed documentation including the full error-handling matrix and tips on 
 ### **External Tools: The `MCPToolCall` Node**
 
 The **`MCPToolCall`** node invokes a single tool on a named Model Context Protocol (MCP) server, with the tool name
-and arguments fixed by the workflow author. The LLM is not in the loop; this is a deterministic, workflow-driven
+and arguments resolved from the authored configuration. The LLM is not in the loop; this is a deterministic, workflow-driven
 tool call, suited to "fetch this specific piece of data" or "perform this specific action" steps.
 
 Servers are declared once in `Public/Configs/MCPServers/<name>.json` and referenced by name from the node. All three
@@ -1068,16 +1080,21 @@ Each MCP server config under `Public/Configs/MCPServers/` describes one transpor
 
 #### **Limitations and Key Usage Notes**
 
-* **One tool per node.** This node is deliberately not an agentic loop. To compose multiple MCP calls or to let an
-  LLM choose which tool to call, use multiple nodes (one `MCPToolCall` each).
-* **No connection pooling in v1.** Each invocation opens a fresh transport. This is simpler and safer; persistent
-  connections may be added later.
+* **One tool per node.** Use one `MCPToolCall` node for each call in a workflow sequence. For model-selected calls,
+  configure MCP in a compatible frontend or harness.
+* Each invocation opens a fresh transport and initializes an MCP session.
 * **stdio spawns a subprocess.** The `command` and `args` you configure run on the Wilmer host with the privileges of
   the Wilmer process. Treat them like any other PythonModule-style integration.
-* **Privacy.** Outbound traffic is limited to whatever transport you configure: local subprocess (stdio), or the URL
-  you wrote down (sse / streamable_http).
+* **Privacy.** The server receives resolved tool arguments, which can include conversation data.
+  HTTP transports can send configured headers. The server can also make its own network requests.
 
 #### **Full Syntax Example**
+
+Copy `Public/Configs/MCPServers/_examples/_example-stdio-filesystem.json` to
+`Public/Configs/MCPServers/filesystem.json`. Set the command to your installed server and its allowed
+directory to a dedicated notes folder. Check that it offers `read_file` and replace the example path
+with an existing file in that folder. This example requires a `[DiscussionId]` tag such as
+`[DiscussionId]pilot[/DiscussionId]` for `pilot.txt`. The ID selects a filename and provides no access control.
 
 ```json
 {
@@ -1087,7 +1104,7 @@ Each MCP server config under `Public/Configs/MCPServers/` describes one transpor
   "server": "filesystem",
   "tool": "read_file",
   "arguments": {
-    "path": "/data/notes/{userId}.txt"
+    "path": "/data/notes/{Discussion_Id}.txt"
   },
   "timeout": 15
 }
@@ -1100,9 +1117,8 @@ For detailed documentation including the full error-handling matrix and per-tran
 
 ### **Concurrency Control: The `WorkflowLock` Node**
 
-The **`WorkflowLock`** node prevents race conditions during long-running, asynchronous operations. It creates a
-temporary lock that halts subsequent workflow executions at that point, ensuring a resource-intensive task (like memory
-generation) isn't triggered multiple times concurrently. If a lock is active, the workflow terminates immediately.
+The **`WorkflowLock`** node requests a temporary lock for a named task. If a lock is active,
+the workflow terminates at that point.
 
 #### **Properties**
 
@@ -1114,7 +1130,9 @@ generation) isn't triggered multiple times concurrently. If a lock is active, th
 
 #### **Limitations and Key Usage Notes**
 
-* **Placement:** The lock should be placed immediately after the responder node and before the long-running task.
+* **Placement:** Use the lock before a task that can be skipped. A busy lock after a responder
+  can prevent a buffered reply from reaching the client. File-based `QualityMemory` has its own
+  [process-local lock](Workflow_Nodes_Memories.md#qualitymemory).
 * **Automatic Release:** Locks are released upon workflow completion or after a 10-minute safety timeout. They are also
   cleared on application restart.
 * **Scope:** Locks are scoped per-user.
@@ -1158,8 +1176,8 @@ This node is separate from the memory system. All settings come from a dedicated
   empty string.
 * **Output Format:** The output uses XML-style tags (`<context_compactor_old>` and `<context_compactor_oldest>`) that
   can be extracted using `TagTextExtractor`.
-* **Compaction Triggers:** Compaction runs on first use, when messages shift between windows, or when the Old window
-  content changes. Otherwise, cached summaries are returned.
+* **Compaction Triggers:** With a nonempty Old window, compaction runs when no Old summary exists or the first
+  or last message hash in that window changes. An edit between those messages can leave the cached summary unchanged.
 
 #### **Full Syntax Example**
 

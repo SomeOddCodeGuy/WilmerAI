@@ -1,14 +1,14 @@
-# /Middleware/workflows/streaming/response_handler.py
+# Middleware/workflows/streaming/response_handler.py
+"""Process streamed text and tool calls for the selected frontend response format."""
 
-import json
 import logging
-import uuid
 from typing import Dict, Generator, Any, Optional, List
 
 from Middleware.api import api_helpers
 from Middleware.common import instance_global_variables
+from Middleware.services.response_builder_service import ResponseBuilderService
 from Middleware.utilities.config_utils import get_is_chat_complete_add_user_assistant, \
-    get_is_chat_complete_add_missing_assistant, get_liveness_tool_call
+    get_is_chat_complete_add_missing_assistant
 from Middleware.utilities.sensitive_logging_utils import sensitive_log
 from Middleware.utilities.streaming_utils import StreamingThinkRemover, strip_leading_response_prefixes
 
@@ -74,7 +74,7 @@ class StreamingResponseHandler:
         # a JSON object), so for the ollamaapichat output format the deltas are
         # accumulated here (keyed by delta index) and emitted once, complete, when
         # the stream finishes.
-        self._ollama_tool_call_buffer: Dict[int, Dict[str, str]] = {}
+        self._ollama_tool_call_buffer: Dict[int, Dict[str, Any]] = {}
 
     def _collect_prefixes(self) -> List[str]:
         """
@@ -257,56 +257,6 @@ class StreamingResponseHandler:
         return strip_leading_response_prefixes(content, self.workflow_node_config, self.endpoint_config,
                                                remove_assistant)
 
-    def _build_liveness_tool_calls(self) -> Optional[List[Dict[str, Any]]]:
-        """
-        Builds the synthetic tool call that keeps an agentic frontend's loop alive.
-
-        Agentic frontends end their autonomous loop the moment a response arrives
-        with no tool call in it. A responder node whose turn is always mid-task
-        (e.g. a report or status turn that produces plain text while the task
-        continues) opts in with "injectLivenessToolCall": true; when such a node's
-        stream produces no tool call of its own, the user's configured liveness
-        tool call (a harmless no-op valid for their frontend) is emitted so the
-        frontend calls back and the task continues unattended. Responders without
-        the property keep the default contract: a text-only response ends the
-        frontend's loop, which is how a finished task is meant to stop.
-
-        A COMPLETELY EMPTY response (no tool call and no text) is exempt from that
-        contract: a model that finished its task says so in text, so zero output is
-        a malfunction, not an answer; delivering it verbatim strands the
-        frontend's loop mid-task (observed live 2026-07-13: an empty doer turn
-        silently ended a run at 69 router turns). When a liveness tool is
-        configured, an empty response gets the keep-alive even from nodes that did
-        not opt in, giving the model another turn instead of a silent stop.
-
-        Returns:
-            Optional[List[Dict[str, Any]]]: A single-entry tool_calls list in
-            streaming delta format, or None when any condition for safe injection
-            is unmet (format cannot carry tool calls, the node did not opt in and
-            the response was not empty, or no liveness tool is configured).
-        """
-        if self.output_format not in ("openaichatcompletion", "ollamaapichat"):
-            return None
-        node_opted_in = self.workflow_node_config.get("injectLivenessToolCall", False)
-        response_is_empty = not self.full_response_text.strip()
-        if not (node_opted_in or response_is_empty):
-            return None
-        config = get_liveness_tool_call()
-        if not config:
-            return None
-        arguments = config.get("arguments")
-        if not isinstance(arguments, dict):
-            arguments = {}
-        return [{
-            "index": 0,
-            "id": f"wilmer_liveness_{uuid.uuid4().hex[:8]}",
-            "type": "function",
-            "function": {
-                "name": config["toolName"].strip(),
-                "arguments": json.dumps(arguments),
-            },
-        }]
-
     def _drain_pending_text(self, finalize_remover: bool) -> str:
         """
         Flushes text held back by the buffering pipeline so it can be emitted now.
@@ -347,48 +297,38 @@ class StreamingResponseHandler:
             if not isinstance(tool_call, dict):
                 continue
             index = tool_call.get("index", 0)
+            function = tool_call.get("function")
+            if type(index) is not int or not isinstance(function, dict):
+                continue
             entry = self._ollama_tool_call_buffer.setdefault(index, {"name": "", "arguments": ""})
-            function = tool_call.get("function") or {}
             name = function.get("name")
             if isinstance(name, str) and name:
                 entry["name"] = name
-            arguments = function.get("arguments")
-            if isinstance(arguments, str):
+            if "arguments" not in function:
+                continue
+            arguments = function["arguments"]
+            if isinstance(arguments, str) and isinstance(entry["arguments"], str):
                 entry["arguments"] += arguments
             elif isinstance(arguments, dict):
-                entry["arguments"] = json.dumps(arguments)
+                entry["arguments"] = arguments
+            elif arguments != "":
+                entry["arguments"] = None
 
-    def _drain_ollama_tool_calls(self) -> Optional[List[Dict[str, Any]]]:
-        """
-        Builds complete Ollama-native tool calls from the accumulated deltas.
+    def _drain_ollama_tool_calls(self, finish_reason: Optional[str]) -> Optional[List[Dict[str, Any]]]:
+        """Return completed calls once, withholding a truncated batch.
+
+        Args:
+            finish_reason (Optional[str]): Terminal reason supplied by the model.
 
         Returns:
-            Optional[List[Dict[str, Any]]]: Tool calls shaped as
-            ``{"function": {"name": ..., "arguments": {...}}}`` with arguments as
-            a JSON object (Ollama's wire format), or None when nothing was
-            accumulated.
+            Optional[List[Dict[str, Any]]]: Native calls in index order, or None.
         """
-        if not self._ollama_tool_call_buffer:
-            return None
-        calls = []
-        for index in sorted(self._ollama_tool_call_buffer):
-            entry = self._ollama_tool_call_buffer[index]
-            raw_arguments = entry["arguments"]
-            arguments: Dict[str, Any] = {}
-            if raw_arguments.strip():
-                try:
-                    parsed = json.loads(raw_arguments)
-                    if isinstance(parsed, dict):
-                        arguments = parsed
-                    else:
-                        logger.warning("Accumulated tool-call arguments parsed to a non-object; "
-                                       "sending empty arguments to the Ollama client.")
-                except json.JSONDecodeError:
-                    logger.warning("Accumulated tool-call arguments were not valid JSON; "
-                                   "sending empty arguments to the Ollama client.")
-            calls.append({"function": {"name": entry["name"], "arguments": arguments}})
+        pending = self._ollama_tool_call_buffer
         self._ollama_tool_call_buffer = {}
-        return calls
+        if not pending or finish_reason not in ("stop", "tool_calls", "end_turn", "stop_sequence"):
+            return None
+        calls = [{"function": pending[index]} for index in sorted(pending)]
+        return ResponseBuilderService.convert_tool_calls_to_ollama_format(calls) or None
 
     def process_stream(self, raw_dict_generator: Generator[Dict[str, Any], None, None]) -> Generator[str, None, None]:
         """
@@ -410,15 +350,13 @@ class StreamingResponseHandler:
 
     def _process_stream_events(self, raw_dict_generator: Generator[Dict[str, Any], None, None]) -> Generator[str, None, None]:
         """
-        Processes a raw dictionary stream from an LLM and yields formatted SSE strings.
+        Format an upstream stream as SSE or Ollama newline-delimited JSON.
 
-        Applies the full pipeline in order: think-block removal, prefix buffering and
-        stripping, group-chat reconstruction, and SSE formatting. Emits a terminal
-        stop event and (for non-Ollama formats) a ``[DONE]`` sentinel at the end of
-        the stream.
-
-        Tool call chunks bypass the text-processing pipeline entirely (no prefix
-        stripping, no think-block removal) and are formatted directly into SSE output.
+        Tool calls bypass text filtering. OpenAI chat streams forward deltas.
+        Ollama chat streams accumulate them for the terminal chunk. Text-only
+        streams normalize ``max_tokens`` to ``length`` and default to ``stop``.
+        The Ollama formatter maps terminal reasons other than ``length`` to ``stop``.
+        Only SSE streams append a ``[DONE]`` sentinel.
 
         Args:
             raw_dict_generator (Generator[Dict[str, Any], None, None]): A generator of
@@ -432,12 +370,13 @@ class StreamingResponseHandler:
         trim_whitespace = self.endpoint_config.get("trimBeginningAndEndLineBreaks", False)
         finish_already_sent = False
         stream_finish_reason = None
-        saw_tool_calls = False
 
         for data_chunk in raw_dict_generator:
             content_delta = data_chunk.get("token") or ""
             finish_reason = data_chunk.get("finish_reason")
-            tool_calls_delta = data_chunk.get("tool_calls")
+            if finish_reason == "max_tokens":
+                finish_reason = "length"
+            tool_calls_delta = None if finish_reason == "length" else data_chunk.get("tool_calls")
 
             # Tool call chunks bypass all text processing (prefix stripping,
             # think-block removal, etc.) and are emitted directly. Use a truthiness
@@ -446,8 +385,6 @@ class StreamingResponseHandler:
             # through the bypass would strip think blocks, skip prefix handling, and
             # drop the text from full_response_text (empty agent output / memory).
             if tool_calls_delta:
-                saw_tool_calls = True
-
                 # Text can still be sitting in the prefix buffer (start-of-stream
                 # optimistic matching) when the first tool-call delta arrives.
                 # Flush it first so the client sees content in generation order,
@@ -480,8 +417,8 @@ class StreamingResponseHandler:
 
                 if self._lowercase_tool_names:
                     for tc in tool_calls_delta:
-                        func = tc.get("function")
-                        if func and isinstance(func.get("name"), str):
+                        func = tc.get("function") if isinstance(tc, dict) else None
+                        if isinstance(func, dict) and isinstance(func.get("name"), str):
                             original_name = func["name"]
                             func["name"] = original_name.lower()
                             if func["name"] != original_name:
@@ -510,7 +447,7 @@ class StreamingResponseHandler:
                         completion_json = api_helpers.build_response_json(
                             token="", finish_reason=finish_reason,
                             request_id=self.request_id,
-                            tool_calls=self._drain_ollama_tool_calls(),
+                            tool_calls=self._drain_ollama_tool_calls(finish_reason),
                         )
                         yield api_helpers.sse_format(completion_json, self.output_format)
                         finish_already_sent = True
@@ -562,7 +499,9 @@ class StreamingResponseHandler:
                     if buffer_full or is_done:
                         should_process = True
 
-                if should_process:
+                # A short reply may still be held by the thinking remover.
+                # Drain it together with the prefix buffer on the terminal event.
+                if should_process and not is_done:
                     content_to_yield = self._process_prefixes_from_buffer()
                     self._prefixes_processed = True
                     self._prefix_buffer = ""
@@ -598,22 +537,9 @@ class StreamingResponseHandler:
             # on a text/empty chunk rather than on the tool-call chunk itself) ride
             # on the final done chunk, complete and in Ollama's native shape. None
             # for every other output format.
-            accumulated_tool_calls = self._drain_ollama_tool_calls()
+            accumulated_tool_calls = self._drain_ollama_tool_calls(stream_finish_reason)
 
-            liveness_tool_calls = None if saw_tool_calls else self._build_liveness_tool_calls()
-            if liveness_tool_calls:
-                logger.info("Liveness guard: response ended with no tool call while the task is "
-                            "mid-flight; injecting the configured no-op tool call to keep the "
-                            "frontend's agent loop alive.")
-                liveness_json = api_helpers.build_response_json(
-                    token="", finish_reason=None,
-                    request_id=self.request_id,
-                    tool_calls=liveness_tool_calls,
-                )
-                yield api_helpers.sse_format(liveness_json, self.output_format)
-
-            final_finish_reason = "tool_calls" if (liveness_tool_calls or accumulated_tool_calls) \
-                else (stream_finish_reason or "stop")
+            final_finish_reason = "tool_calls" if accumulated_tool_calls else (stream_finish_reason or "stop")
             final_completion_json = api_helpers.build_response_json(token="", finish_reason=final_finish_reason,
                                                                     request_id=self.request_id,
                                                                     tool_calls=accumulated_tool_calls)

@@ -31,11 +31,11 @@ a request blocked before response headers is interrupted; transport timeouts sti
 ### Idempotent Retries
 
 The OpenAI completion endpoints (`/v1/chat/completions`, `/v1/completions`) honor an optional
-`X-Idempotency-Key` header (opaque string, <= 128 chars, case-insensitive). Send the same value across all
+`X-Idempotency-Key` header (opaque value up to 128 characters). Send the same case-sensitive value across all
 retries of one logical request; use a fresh value per new request. When a key arrives that is still in flight,
-WilmerAI cancels the abandoned original and serves the new request fresh, so a retry never double-generates on
-the backend. Retry only on failures that happen before the response starts. Header absent = legacy behavior.
-Keys are process-local (not persisted across restarts).
+WilmerAI requests cancellation of the earlier attempt and starts a fresh response. The attempts can overlap.
+Retry only before the response starts. Omitting the header disables key-based cancellation.
+The registry is process-local. Requests with the same API key share a scope. Unkeyed requests share the anonymous scope.
 
 ### WilmerProxy Runtime Mode
 
@@ -146,7 +146,7 @@ Automatically injects timestamps into conversation messages before sending to th
 | Property | Description |
 |---|---|
 | `addDiscussionIdTimestampsForLLM` | Set to true to enable. |
-| `useRelativeTimestamps` | If true: `[Sent 5 minutes ago]`. If false (default): `(Saturday, 2025-09-20 16:30:05)`. |
+| `useRelativeTimestamps` | If true: `[Sent 5 minutes ago]`. If false (default): `(Thursday, 2026-01-01 16:30:05)`. |
 | `useGroupChatTimestampLogic` | If true, commit assistant timestamps immediately (for group chats). If false, commit on next user turn (recommended for 1-on-1). |
 
 Timestamps are stored per-discussion in a JSON file. Historical messages without timestamps are backfilled
@@ -161,23 +161,29 @@ The `{time_context_summary}` variable provides a natural language summary:
 
 Four-part persistent memory tied to a `discussionId`:
 
-1. **Long-Term Memory File** (`<id>_memories.json`): Chronological summarized chunks.
-2. **Rolling Chat Summary** (`<id>_chat_summary.json`): Continuously updated high-level summary.
-3. **Vector Memory Database** (`vector_memory.db` in the discussion folder; a legacy `<id>_vector_memory.db` at the old `Public/` location keeps being used if present): Structured memory objects indexed for full-text keyword search (SQLite FTS5/BM25). Optionally also stores per-model embeddings (`embeddingEndpointName` in memory settings) enabling semantic/hybrid search on `VectorMemorySearch` (`searchMode`, merged via RRF); degrades to keyword search when embeddings are unavailable.
-4. **State Document** (`state_document.md`): Optional always-injected markdown snapshot of what is currently true (profile / world state); maintained by a merge sub-workflow (`useStateDocument`), read via `GetCurrentStateDocument`.
+1. **Long-Term Memory File** (`memories.json`): Chronological summarized chunks.
+2. **Rolling Chat Summary** (`chat_summary.json`): Continuously updated high-level summary.
+3. **Vector Memory Database** (`vector_memory.db` in the discussion folder, with legacy `Public/<id>_vector_memory.db` fallback only for unkeyed discussions lacking the new file): Structured memory objects indexed for full-text keyword search (SQLite FTS5/BM25). Optionally also stores per-model embeddings (`embeddingEndpointName` in memory settings) enabling semantic/hybrid search on `VectorMemorySearch` (`searchMode`, merged via RRF); degrades to keyword search when embeddings are unavailable.
+4. **State Document** (`state_document.md`): Read the generated snapshot with `GetCurrentStateDocument`. **Experimental** automatic merges (`useStateDocument`) can overwrite manual edits. Keep independent backups before use.
 
-**Writer nodes** (slow, run after response): `QualityMemory`, `chatSummarySummarizer`, `FullChatSummary` (default mode).
+**Writer nodes** such as `QualityMemory`, `chatSummarySummarizer` and `FullChatSummary` (default mode)
+run at their configured position in the workflow.
 
 **Reader nodes** (fast, use inline): `VectorMemorySearch`, `GetCurrentSummaryFromFile`, `RecentMemorySummarizerTool`,
 `GetCurrentMemoryFromFile`, `GetCurrentStateDocument`, `FullChatSummary` (with `isManualConfig: true`).
 
-**Typical pattern:** Read memory -> LLM responds -> WorkflowLock -> QualityMemory runs in background.
+For file memory, `QualityMemory` uses a process-local lock. Set a positive
+`condensationLockTimeoutSeconds` to bound the wait. Non-streaming requests wait for all nodes.
+A busy `WorkflowLock` after the responder can prevent delivery of the reply.
 
-Memory generation triggers when either the token threshold (`chunkEstimatedTokenSize`) or message count threshold
-(`maxMessagesBetweenChunks`) is reached, whichever comes first.
+File memory uses the token threshold (`chunkEstimatedTokenSize`) or message count threshold
+(`maxMessagesBetweenChunks`). A check that starts without a memory file uses only the token threshold.
 
-**Memory condensation** (optional): Automatically consolidates older file-based memories into fewer, denser summaries.
-Configured via `condenseMemories`, `memoriesBeforeCondensation`, `memoryCondensationBuffer` in the memory settings file.
+**Experimental memory condensation** replaces older file-based memories with generated summaries.
+Back up the [active memory file](../User_Documentation/Core_Features/Memories.md#maintenance-regenerating-memories)
+and tracker before enabling `condenseMemories`. Wilmer checks each nested file first. Without
+an API key, an existing `<id>_memories.json` or `<id>_chat_summary.json` still applies when
+the corresponding nested file is absent.
 
 See 5_Workflow_Memory.md for full memory node details and 4_Workflow_Variables.md for variables.
 
@@ -188,14 +194,15 @@ See 5_Workflow_Memory.md for full memory node details and 4_Workflow_Variables.m
 When a client sends `Authorization: Bearer <key>`:
 - **Directory isolation** activates automatically for built-in discussion files. Workflow files receive the same scope
   when their path starts with `{Discussion_Directory}`.
-- **Encryption** activates if `encryptUsingApiKey: true` in user config: files encrypted at rest with Fernet
-  (AES-128-CBC + HMAC-SHA256) derived from the API key.
+- **Experimental encryption** with `encryptUsingApiKey: true` uses Fernet on supported writes. Back up existing
+  data independently and keep the exact workflow selection and original key. There is no key reset.
 
 The key is a client storage namespace, not a validated login credential. Independent clients should use different
 high-entropy keys. When no key is sent, clients using the same discussion ID share the original directory.
 
-Encrypted files: memories, summaries, timestamps, vision cache, condensation tracker, context compactor state.
-**Not encrypted:** SQLite databases (vector memory, workflow locks), configuration files.
+Covered on write: memories, summaries, timestamps, vision cache, condensation tracker, context compactor state
+and the built-in state document. Backups retain their previous format.
+**Not encrypted:** SQLite databases (vector memory, workflow locks), custom text and configuration files.
 
 **Log redaction:** Automatic when encryption is active. Can also be enabled independently with
 `redactLogOutput: true` in user config.
@@ -209,7 +216,7 @@ warnings when an operator permits fetching after a robots failure.
 Cancellation callbacks capture the generation's privacy flag at registration. Cleanup and cancellation-service error
 logs keep that policy across threads or greenlets, preserve a private caller and restore caller state after invocation.
 
-**Key management:** WilmerAI does not store/validate keys. Lost keys make encrypted files unrecoverable. Preserve the
+**Key management:** Discussion storage uses a hash for the key directory and does not authenticate clients. Lost keys make encrypted files unrecoverable. Preserve the
 original API key and workflow selection; disabling encryption does not decrypt existing files. Runtime encryption
 occurs during individual built-in discussion file writes.
 
@@ -225,7 +232,7 @@ Controls how many requests WilmerAI processes simultaneously.
 | `--concurrency-timeout N` | 900 (15 min) | Seconds to wait for a slot before returning HTTP 503. |
 | `--concurrency-level LEVEL` | `wilmer` | Where the gate is enforced. `wilmer` gates at the WSGI front door; `endpoint` lifts that gate and serializes only outbound LLM API calls so reentrant requests cannot deadlock. |
 
-Applies to POST endpoints only. GET (models list) and DELETE (cancellation) are always available.
+GET (models list) and DELETE (cancellation) bypass the POST concurrency gate but still need a server worker.
 
 In multi-user mode, the concurrency gate is shared across all users, protecting shared LLM hardware. In `endpoint`
 mode the protection is preserved (only one LLM call at a time at `--concurrency 1`) while requests themselves can
@@ -286,27 +293,36 @@ never modified.
 
 ## Tool Call Passthrough
 
-Set `allowTools: true` on the responding `Standard` node. Tool definitions from the frontend are forwarded
-to the backend LLM. If the LLM responds with tool calls, they're relayed back to the frontend. Works with
-OpenAI, Claude, and Ollama backends.
+Set `allowTools: true` on the responding `Standard` node to forward frontend tool definitions to an OpenAI,
+Claude or Ollama chat backend and relay its tool calls to the frontend. For a buffered chat reply ending
+with `length` or `max_tokens`, WilmerAI keeps the available text and withholds the calls.
+The text can be empty. Check for `"length"` in OpenAI `finish_reason` or Ollama `done_reason`.
+On OpenAI chat requests, `tool_choice: "none"` suppresses proposals from the tool-enabled node.
+WilmerAI also omits tool definitions for Ollama and Claude backends in that round.
+The incoming Ollama chat route (`/api/chat`) ignores `tool_choice`.
+Ollama chat output buffers streamed calls until a successful finish. OpenAI clients can receive
+native call fragments before the final status. Check completion and arguments before executing.
+Ollama output treats missing arguments or a blank string as `{}` and skips calls with malformed
+nonblank JSON or non-object arguments. Both chat routes accept optional `is_error` (boolean)
+and `tool_name` (nonblank string) on tool results.
 
-Only useful on the responding node. Set `includeToolCallsInConversation: true` to make tool call summaries
-visible in conversation variables for downstream nodes.
+Enable `allowTools` only on the responding node. The General and Task examples use
+`toolHistoryMode: "variables"` and `serializeConversation: true` with
+`{tool_call_results}` and `{chat_user_prompt_conversation}` in their prompts. The frontend
+provides results and executes any calls it chooses to accept.
 
-For multi-round tool loops through an authored-prompt responder (a node with a `prompt` field), also set
-`appendNativeToolExchange: true`: the trailing assistant `tool_calls` turn and its `role:"tool"` results are
-then sent as native messages after the authored prompt (and excluded from the text transcript), so the model
-generates from the standard post-tool-result position instead of imitating tool syntax as text. Collection-mode
-responders (no `prompt`) already send native tool history. Completions-paradigm backends ignore tools entirely.
+For legacy authored prompts, `includeToolCallsInConversation` adds call summaries to plain
+history. To append a trailing tool exchange as native chat turns instead, use
+`appendNativeToolExchange: true` on a supported chat backend. Variables mode skips this append.
+Collection-mode chat nodes already send native history.
 
 `appendNativeToolExchange` controls history delivery independently of `allowTools`. An authored-prompt internal
 planner can enable it while keeping `allowTools: false` to inspect the live call and result as native messages without
 receiving tool definitions or giving its output a frontend execution path. Only the responding node should enable
 `allowTools` when the frontend must execute the model's calls.
 
-Set `lowercaseToolCallFunctionNames: true` to lowercase function names in tool call responses before relaying
-them to the frontend. This fixes local models (Gemma, Qwen, etc.) that produce capitalized names like `Glob`
-instead of `glob`. Off by default; do not enable for frontends like Claude Code that expect original casing.
+Set `lowercaseToolCallFunctionNames: true` only for clients expecting lowercase names. It defaults
+to false. A forced function keeps its original spelling in both streaming and buffered replies.
 
 ## Structured Output (Grammar-Constrained Responses)
 
@@ -314,10 +330,13 @@ Backends declare a per-request constraint mechanism in their ApiType config: `st
 (the payload key, dotted for nesting) and `style` (`openaiJsonSchema` for llama.cpp/LM Studio/vLLM/OpenAI's
 `response_format`, `raw` for Ollama's `format`); absent = unsupported. Two uses:
 
-1. **Automatic tool enforcement**: when a request's `tool_choice` is a forced function or `"required"`, the round
-   is grammar-constrained to a tool-call JSON shape and converted back to a `tool_calls` response. Native tools are
-   dropped from that payload (schema+tools conflict on llama.cpp/Ollama) and injected as text. Output is
-   parse-checked with one redraw (some backends fail open). `tool_choice: "auto"` is never touched.
+1. **Automatic tool enforcement** applies when `tool_choice` forces a function or is `"required"`. The round
+   sends tool definitions as text because native tools conflict with a schema on llama.cpp and Ollama.
+   WilmerAI buffers streamed output, checks the JSON and converts a valid result into `tool_calls`.
+   A forced function permits only its exact name. With `"required"`, the name must be advertised.
+   An invalid proposal gets one retry. If either attempt ends with `length`
+   or `max_tokens`, WilmerAI returns the available text without converting it to a call or retrying,
+   even if the JSON looks complete. This mechanism leaves `tool_choice: "auto"` unchanged.
 2. **`structuredOutputFile` node property**: pins a node's output to a JSON Schema file from
    `Public/Configs/StructuredOutputs/<sub>/` (sub = `structuredOutputConfigsSubDirectory` user key, default
    username, root fallback). The output IS the constrained JSON text.

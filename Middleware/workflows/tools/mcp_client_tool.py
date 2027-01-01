@@ -1,4 +1,5 @@
-# /Middleware/workflows/tools/mcp_client_tool.py
+# Middleware/workflows/tools/mcp_client_tool.py
+"""List tools or call a specified tool on a configured MCP server."""
 
 import asyncio
 import json
@@ -16,11 +17,21 @@ _VALID_TRANSPORTS = ("stdio", "sse", "streamable_http")
 
 
 class MCPToolCallError(RuntimeError):
-    """Raised when an MCP tool invocation fails for any reason."""
+    """Separate operator diagnostics from an explicitly requested error result."""
+
+    def __init__(self, message: str, *, node_output: Optional[str] = None):
+        """Keep private MCP details out of exception formatting.
+
+        Args:
+            message (str): Diagnostic suitable for a traceback.
+            node_output (Optional[str]): Error text for onError return, defaulting to message.
+        """
+        super().__init__(message)
+        self.node_output = message if node_output is None else node_output
 
 
-def _timed_out_message(server_name: str, tool_name: str, timeout: float) -> str:
-    """Builds the standard timeout error message for an MCP call.
+def _timeout_error(server_name: str, tool_name: str, timeout: float) -> MCPToolCallError:
+    """Build the timeout diagnostic and the workflow's error result.
 
     Args:
         server_name (str): The MCP server name, for the message.
@@ -28,11 +39,12 @@ def _timed_out_message(server_name: str, tool_name: str, timeout: float) -> str:
         timeout (float): The timeout, in seconds, that was exceeded.
 
     Returns:
-        str: The formatted timeout error message.
+        MCPToolCallError: A timeout without resolved names in the diagnostic.
     """
-    return (
-        f"MCP call to '{server_name}.{tool_name}' timed out after {timeout}s "
-        f"(connect, initialize handshake, or tool call did not complete)."
+    return MCPToolCallError(
+        f"MCP call timed out after {timeout}s.",
+        node_output=f"MCP call to '{server_name}.{tool_name}' timed out after {timeout}s "
+                    "(connect, initialize handshake, or tool call did not complete)."
     )
 
 
@@ -56,29 +68,29 @@ def _load_validated_server_config(server_name: str) -> Dict[str, Any]:
     # inside MCPServers/). A server name is a bare identifier mapping to a filename.
     if "/" in server_name or "\\" in server_name or ":" in server_name or server_name in (".", ".."):
         raise MCPToolCallError(
-            f"Invalid MCP server name {server_name!r}: must not contain path separators "
-            f"or a drive-letter prefix."
+            "Invalid MCP server name. It must not contain path separators or a drive-letter prefix.",
+            node_output=f"Invalid MCP server name {server_name!r}: must not contain path separators "
+                        "or a drive-letter prefix."
         )
 
     try:
         server_config = load_mcp_server_config(server_name)
-    except FileNotFoundError as exc:
-        # Surface a missing registry file as the service's own error type so the
-        # node's onError contract (and call_tool's documented Raises) hold for a
-        # misconfigured server name, instead of leaking a bare FileNotFoundError.
+    except FileNotFoundError:
         raise MCPToolCallError(
-            f"MCP server config '{server_name}' was not found under Public/Configs/MCPServers/."
-        ) from exc
-    except (json.JSONDecodeError, OSError) as exc:
-        # Same reasoning for a config file that exists but cannot be read or parsed.
+            "MCP server config was not found under Public/Configs/MCPServers/.",
+            node_output=f"MCP server config '{server_name}' was not found under Public/Configs/MCPServers/."
+        ) from None
+    except (ValueError, OSError) as exc:
         raise MCPToolCallError(
-            f"MCP server config '{server_name}' could not be loaded: {exc}"
-        ) from exc
+            "MCP server config could not be loaded. Check permissions and JSON syntax.",
+            node_output=f"MCP server config '{server_name}' could not be loaded: {exc}"
+        ) from None
     transport = server_config.get("transport")
     if transport not in _VALID_TRANSPORTS:
         raise MCPToolCallError(
-            f"MCP server '{server_name}' has invalid or missing 'transport' "
-            f"(must be one of {_VALID_TRANSPORTS}; got {transport!r})."
+            f"MCP server has invalid or missing 'transport'. Choose one of {_VALID_TRANSPORTS}.",
+            node_output=f"MCP server '{server_name}' has invalid or missing 'transport' "
+                        f"(must be one of {_VALID_TRANSPORTS}; got {transport!r})."
         )
     return server_config
 
@@ -117,8 +129,8 @@ def _run_mcp_operation(coro: Coroutine, server_name: str, op_name: str, timeout:
         return asyncio.run(asyncio.wait_for(coro, timeout=timeout))
     except MCPToolCallError:
         raise
-    except asyncio.TimeoutError as exc:
-        raise MCPToolCallError(_timed_out_message(server_name, op_name, timeout)) from exc
+    except asyncio.TimeoutError:
+        raise _timeout_error(server_name, op_name, timeout) from None
     except BaseExceptionGroup as exc:
         # anyio task groups (used by the MCP SDK transports) surface a failure wrapped
         # in a possibly-nested group that hides the real cause behind a generic
@@ -127,15 +139,15 @@ def _run_mcp_operation(coro: Coroutine, server_name: str, op_name: str, timeout:
         if tool_error is not None:
             raise _innermost_exception(tool_error) from None
         if exc.subgroup((asyncio.TimeoutError, TimeoutError)) is not None:
-            raise MCPToolCallError(_timed_out_message(server_name, op_name, timeout)) from exc
+            raise _timeout_error(server_name, op_name, timeout) from None
         cause = _innermost_exception(exc)
-        raise MCPToolCallError(
-            f"MCP call to '{server_name}.{op_name}' failed: {cause}"
-        ) from cause
+        detail = str(cause)
     except Exception as exc:
-        raise MCPToolCallError(
-            f"MCP call to '{server_name}.{op_name}' failed: {exc}"
-        ) from exc
+        detail = str(exc)
+    raise MCPToolCallError(
+        "MCP call failed. Check the configured transport and server.",
+        node_output=f"MCP call to '{server_name}.{op_name}' failed: {detail}"
+    )
 
 
 class MCPClient:
@@ -172,9 +184,8 @@ class MCPClient:
             timeout (float): Overall per-call timeout in seconds. Bounds the entire
                 operation (transport connect, ``session.initialize()`` handshake,
                 and the ``session.call_tool`` call) via ``asyncio.wait_for`` (and is
-                also passed to ``call_tool`` as ``read_timeout_seconds``). A stdio
-                server that spawns but never completes the MCP handshake therefore
-                cannot block the calling worker indefinitely.
+                also passed to ``call_tool`` as ``read_timeout_seconds``). Cancellation
+                and transport cleanup can take additional time.
 
         Returns:
             str: The flattened tool result.
@@ -195,9 +206,6 @@ class MCPClient:
     def list_tools(self, server_name: str, timeout: float = 30.0) -> Dict[str, Dict[str, Any]]:
         """
         Lists the tools exposed by a named MCP server, normalized for prompt formatting.
-
-        Each tool is normalized to the ``{"llm_schema": {...}}`` shape that the agentic
-        workflow's prompt formatter expects, keyed by tool name.
 
         Args:
             server_name (str): The name of an MCP server config under ``Public/Configs/MCPServers/``.
@@ -226,7 +234,7 @@ class MCPClient:
         for tool in tools:
             name = getattr(tool, "name", None)
             if not name:
-                logger.warning(f"MCP server '{server_name}' returned a tool without a name. Skipping.")
+                logger.warning("MCP server returned a tool without a name. Skipping.")
                 continue
             description = getattr(tool, "description", None) or f"Execute {name}"
             parameters = getattr(tool, "inputSchema", None) or {"type": "object", "properties": {}}
@@ -287,7 +295,8 @@ async def _connect_streams(
         url = server_config.get("url")
         if not url:
             raise MCPToolCallError(
-                f"MCP server '{server_name}' (sse) requires a 'url' field."
+                "MCP server (sse) requires a 'url' field.",
+                node_output=f"MCP server '{server_name}' (sse) requires a 'url' field."
             )
         async with sse_client(
             url,
@@ -301,7 +310,8 @@ async def _connect_streams(
     url = server_config.get("url")
     if not url:
         raise MCPToolCallError(
-            f"MCP server '{server_name}' (streamable_http) requires a 'url' field."
+            "MCP server (streamable_http) requires a 'url' field.",
+            node_output=f"MCP server '{server_name}' (streamable_http) requires a 'url' field."
         )
     async with streamablehttp_client(
         url,
@@ -395,8 +405,8 @@ async def _call_tool_in_session(
 
     if getattr(result, "isError", False):
         raise MCPToolCallError(
-            f"MCP tool '{tool_name}' reported an error: "
-            f"{_flatten_content(getattr(result, 'content', []))}"
+            "MCP tool reported an error.",
+            node_output=f"MCP tool '{tool_name}' reported an error: {_flatten_content(getattr(result, 'content', []))}"
         )
 
     return _flatten_result(result)

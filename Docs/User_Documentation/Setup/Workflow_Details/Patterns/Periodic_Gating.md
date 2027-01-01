@@ -1,5 +1,8 @@
 # The Periodic Gating Pattern (Turn Counter)
 
+> **Experimental file writes.** Use a dedicated, disposable counter file. The example overwrites it in
+> plaintext. Do not point it at a document you need to keep.
+
 ## The problem
 
 Some workflow steps are expensive or noisy to run on every single turn: collecting facts into a log, re-summarizing,
@@ -91,8 +94,7 @@ Annotated JSON example. Remove comments before saving it as a configuration file
 The Run step gets a **batch**: the whole stretch since the last run. Give it a token-bounded window of the recent
 conversation (e.g. `{chat_user_prompt_min_n_max_tokens}` with `minMessagesInVariable` set to the batch size) plus
 whatever context helps it do good work: the rolling chat summary (the story so far), and the system prompt's persona and
-setting. Processing a batch at once means each event or change is handled **once**, which is why this cleanly avoids the
-"re-processed every turn" duplication that a per-turn gate suffers.
+setting. Batching reduces repeated work. Retries or an unsuccessful counter update can still repeat a batch.
 
 ## The weak-model caveat (read this before shipping to small models)
 
@@ -101,14 +103,10 @@ when each model call is slow. But watch the **Run step's output**.
 
 A small model asked to emit a *multi-item list* ("write all the new events from this batch") can fall into a repetition
 loop, emitting the same items over and over until it hits the token cap. If that output is then **appended** to a file,
-the loop is multiplied into the file, producing a worse result than doing the work per-turn. This is a real, observed
-failure on ~4B-class models. On capable models it does not happen; they emit clean lists.
-
-Safeguards, if you must run this on small models:
+the duplicates become part of the file. Check the output before saving it, regardless of model size.
 
 - **Cap the Run step's `maxResponseSizeInTokens` tightly** so a loop is cut short.
-- **Prefer an overwrite/rewrite over an append** for the gated write, so a bad output *replaces* the file rather than
-  accumulating into it.
+- Back up important data before testing either write mode. Overwriting can discard earlier entries.
 - **Add a mechanical exact-line de-duplication** of the file as a backstop after the write.
 - If none of those is acceptable, keep the per-turn approach on small models and reserve periodic gating for larger
   ones. (A per-turn writer that emits one item at a time is much less prone to the loop.)

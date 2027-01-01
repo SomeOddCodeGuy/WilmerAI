@@ -70,7 +70,7 @@ def _legacy_vector_db_path_cwd(discussion_id: str) -> str:
     )
 
 
-def _get_db_path(discussion_id: str, api_key_hash: Optional[str] = None) -> str:
+def _get_db_path(discussion_id: str, api_key_hash: Optional[str] = None) -> Optional[str]:
     """
     Returns the SQLite database file path for a specific discussion's vector memory.
 
@@ -97,15 +97,15 @@ def _get_db_path(discussion_id: str, api_key_hash: Optional[str] = None) -> str:
             :func:`config_utils.get_discussion_folder_path`.
 
     Returns:
-        str: The full path to the discussion-specific SQLite database file.
+        Optional[str]: Database path, or None if storage precedence cannot be established.
     """
     discussion_folder = config_utils.get_discussion_folder_path(
         discussion_id, api_key_hash=api_key_hash
     )
     new_path = os.path.join(discussion_folder, 'vector_memory.db')
 
-    if os.path.exists(new_path):
-        return new_path
+    if not config_utils.discussion_path_is_missing(new_path):
+        return new_path if os.path.isfile(new_path) else None
 
     # The pre-refactor legacy DBs lived in shared, non-isolated 'Public/...' locations
     # that predate per-user directory isolation. Only fall back to them in single-user
@@ -114,25 +114,31 @@ def _get_db_path(discussion_id: str, api_key_hash: Optional[str] = None) -> str:
     # legacy probes entirely and use the isolated new path.
     if api_key_hash is None:
         project_root_legacy = _legacy_vector_db_path(discussion_id)
-        if os.path.exists(project_root_legacy):
+        if os.path.isfile(project_root_legacy):
             logger.info(
                 "Using legacy vector memory database at '%s'. Move the file to '%s' to migrate.",
                 project_root_legacy,
                 new_path,
             )
             return project_root_legacy
+        if not config_utils.discussion_path_is_missing(project_root_legacy):
+            return None
 
         # The old code wrote a cwd-relative 'Public/...' file; on non-project-root
         # launches this differs from the project-root candidate above. Probe it so
         # an existing user's vector memories are not orphaned by a fresh empty DB.
         cwd_legacy = _legacy_vector_db_path_cwd(discussion_id)
-        if os.path.abspath(cwd_legacy) != os.path.abspath(project_root_legacy) and os.path.exists(cwd_legacy):
+        if os.path.abspath(cwd_legacy) == os.path.abspath(project_root_legacy):
+            return new_path
+        if os.path.isfile(cwd_legacy):
             logger.info(
                 "Using legacy vector memory database at '%s'. Move the file to '%s' to migrate.",
                 cwd_legacy,
                 new_path,
             )
             return cwd_legacy
+        if not config_utils.discussion_path_is_missing(cwd_legacy):
+            return None
 
     return new_path
 
@@ -193,6 +199,9 @@ def get_db_connection(discussion_id: str, api_key_hash: Optional[str] = None) ->
         Optional[sqlite3.Connection]: A database connection object if successful, otherwise None.
     """
     db_path = _get_db_path(discussion_id, api_key_hash=api_key_hash)
+    if db_path is None:
+        logger.error("Cannot verify the vector database location. Check storage access and any linked paths.")
+        return None
     is_uri = db_path.startswith("file:")
 
     try:
@@ -276,6 +285,201 @@ def initialize_vector_db(discussion_id: str, api_key_hash: Optional[str] = None)
             conn.close()
 
 
+def _insert_memory(conn, discussion_id, memory_text, metadata_json_str, index_topics):
+    """Insert a memory and search entry in the caller's transaction.
+
+    Args:
+        conn (sqlite3.Connection): Open discussion database.
+        discussion_id (str): Owner of the memory.
+        memory_text (str): Generated summary.
+        metadata_json_str (str): Serialized search metadata.
+        index_topics (bool): Include topics in the keyword index.
+
+    Returns:
+        int: Row identifier shared by the memory and its search entry.
+
+    Raises:
+        json.JSONDecodeError: The metadata is not valid JSON.
+        sqlite3.Error: A memory or index write failed. The caller owns rollback.
+    """
+    metadata = json.loads(metadata_json_str)
+
+    cursor = conn.cursor()
+    date_added = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+    cursor.execute(
+        'INSERT INTO memories (discussion_id, memory_text, date_added, metadata_json) VALUES (?, ?, ?, ?)',
+        (discussion_id, memory_text, date_added, metadata_json_str)
+    )
+    memory_id = cursor.lastrowid
+
+    def format_for_fts(data):
+        """Prepare a search field for full-text indexing.
+
+        Args:
+            data (str | list): Metadata value for one index column.
+
+        Returns:
+            str: Original text, space-separated list items without double quotes,
+                or an empty string for an empty field.
+        """
+        if isinstance(data, list):
+            return ' '.join(str(item).replace('"', '') for item in data)
+        return data if data else ''
+
+    title = metadata.get('title', '')
+    summary = metadata.get('summary', '')
+    entities = format_for_fts(metadata.get('entities', []))
+    key_phrases = format_for_fts(metadata.get('key_phrases', []))
+    if index_topics:
+        # Topics often carry the conversation-level context (e.g. the group
+        # or activity a fact belongs to) that the memory body omits; folding
+        # them into the existing key_phrases column makes them searchable
+        # without an FTS schema change.
+        topics = format_for_fts(metadata.get('topics', []))
+        if topics:
+            key_phrases = f"{key_phrases} {topics}".strip()
+
+    cursor.execute(
+        '''
+        INSERT INTO memories_fts (rowid, title, summary, entities, key_phrases, memory_text_unweighted)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ''',
+        (memory_id, title, summary, entities, key_phrases, memory_text)
+    )
+    return memory_id
+
+
+def _insert_bookmark(conn, discussion_id, message_hash):
+    """Record progress in the same transaction as the corresponding facts.
+
+    Args:
+        conn (sqlite3.Connection): Open discussion database.
+        discussion_id (str): Owner of the progress log.
+        message_hash (str): Hash of the last message covered by the chunk.
+
+    Raises:
+        sqlite3.Error: The progress write failed. The caller owns rollback.
+    """
+    timestamp_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
+
+    conn.execute(
+        '''
+        INSERT INTO vector_memory_hash_log (discussion_id, message_hash, timestamp)
+        VALUES (?, ?, ?)
+        ''',
+        (discussion_id, message_hash, timestamp_iso)
+    )
+
+
+def store_vector_chunk(discussion_id: str, memories: List[dict], message_hash: str,
+                       api_key_hash: Optional[str] = None, index_topics: bool = False) -> List[tuple]:
+    """Commit the complete chunk before making it available to downstream updates.
+
+    Args:
+        discussion_id (str): Owner of the memories.
+        memories (List[dict]): Accepted metadata records with summaries in source order.
+        message_hash (str): Hash of the last message covered by the chunk.
+        api_key_hash (str | None): Optional discussion storage scope, unkeyed by default.
+        index_topics (bool): Include topics in the keyword index. Defaults to False.
+
+    Returns:
+        List[tuple]: Committed ID and summary pairs, or an empty list for no records,
+            a serialization failure or a failed database operation.
+    """
+    if not memories:
+        return []
+    conn = get_db_connection(discussion_id, api_key_hash=api_key_hash)
+    if conn is None:
+        return []
+    try:
+        stored = []
+        with conn:
+            for metadata in memories:
+                text = metadata['summary']
+                memory_id = _insert_memory(conn, discussion_id, text, json.dumps(metadata), index_topics)
+                stored.append((memory_id, text))
+            _insert_bookmark(conn, discussion_id, message_hash)
+        return stored
+    except (sqlite3.Error, ValueError, TypeError, OverflowError, RecursionError):
+        logger.error("Cannot store the vector memory chunk and its progress. Check database access and metadata.")
+        return []
+    finally:
+        conn.close()
+
+
+def pending_state_facts(discussion_id: str, scope: str, before_id: int,
+                        api_key_hash: Optional[str] = None) -> List[tuple[int, str]]:
+    """Read missed facts for the next scheduled merge without loading raw messages.
+
+    Args:
+        discussion_id (str): Discussion being summarized.
+        scope (str): Hash identifying the discussion, profile and merge workflow.
+        before_id (int): First memory in the newly committed chunk.
+        api_key_hash (str | None): Optional discussion storage scope, unkeyed by default.
+
+    Returns:
+        List[tuple[int, str]]: Pending IDs and summaries, oldest first, or an empty
+            list when no earlier facts are pending.
+
+    Raises:
+        OSError: The database could not be opened or the pending facts could not be read.
+    """
+    conn = get_db_connection(discussion_id, api_key_hash=api_key_hash)
+    if conn is None:
+        raise OSError("Cannot open the database for state updates.")
+    try:
+        if not conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='pending_state_facts'").fetchone():
+            return []
+        rows = conn.execute(
+            'SELECT m.id, m.memory_text FROM pending_state_facts p JOIN memories m ON m.id = p.memory_id '
+            'WHERE m.discussion_id = ? AND p.scope = ? AND p.memory_id < ? ORDER BY p.memory_id',
+            (discussion_id, scope, before_id))
+        return [(memory_id, text) for memory_id, text in rows]
+    except sqlite3.Error as error:
+        raise OSError("Cannot read pending state updates.") from error
+    finally:
+        conn.close()
+
+
+def record_state_result(discussion_id: str, scope: str, ids: List[int], saved: bool,
+                        api_key_hash: Optional[str] = None) -> None:
+    """Retain only references to recent missed facts, clearing them after a successful merge.
+
+    Args:
+        discussion_id (str): Owner of the state document.
+        scope (str): Hash identifying the discussion, profile and merge workflow.
+        ids (List[int]): Pending IDs supplied to a successful merge, or newly
+            committed IDs to retain after a failed merge.
+        saved (bool): Whether the document was saved with prior and current facts.
+        api_key_hash (str | None): Optional discussion storage scope, unkeyed by default.
+
+    Raises:
+        OSError: The database could not be opened or the pending IDs could not be updated.
+    """
+    conn = get_db_connection(discussion_id, api_key_hash=api_key_hash)
+    if conn is None:
+        raise OSError("Cannot open the database for state updates.")
+    try:
+        with conn:
+            if saved:
+                conn.executemany('DELETE FROM pending_state_facts WHERE scope = ? AND memory_id = ?',
+                                 [(scope, memory_id) for memory_id in ids])
+            else:
+                conn.execute('CREATE TABLE IF NOT EXISTS pending_state_facts '
+                             '(memory_id INTEGER PRIMARY KEY, scope TEXT NOT NULL)')
+                conn.executemany('INSERT INTO pending_state_facts (memory_id, scope) VALUES (?, ?)',
+                                 [(memory_id, scope) for memory_id in ids])
+                # Keep a long outage from crowding new facts out of the merge prompt.
+                conn.execute('DELETE FROM pending_state_facts WHERE scope = ? AND memory_id IN '
+                             '(SELECT memory_id FROM pending_state_facts WHERE scope = ? '
+                             'ORDER BY memory_id DESC LIMIT -1 OFFSET 32)', (scope, scope))
+    except sqlite3.Error as error:
+        raise OSError("Cannot record pending state updates.") from error
+    finally:
+        conn.close()
+
+
 def add_memory_to_vector_db(discussion_id: str, memory_text: str, metadata_json_str: str,
                             api_key_hash: Optional[str] = None,
                             index_topics: bool = False) -> Optional[int]:
@@ -302,52 +506,13 @@ def add_memory_to_vector_db(discussion_id: str, memory_text: str, metadata_json_
         return None
 
     try:
-        # Parse metadata first to fail fast before any database writes.
-        metadata = json.loads(metadata_json_str)
-
-        cursor = conn.cursor()
-        date_added = datetime.datetime.now(datetime.timezone.utc).isoformat()
-
-        cursor.execute(
-            'INSERT INTO memories (discussion_id, memory_text, date_added, metadata_json) VALUES (?, ?, ?, ?)',
-            (discussion_id, memory_text, date_added, metadata_json_str)
-        )
-        memory_id = cursor.lastrowid
-
-        def format_for_fts(data):
-            """Helper to format metadata fields (especially lists) for FTS indexing."""
-            if isinstance(data, list):
-                # Join list items with spaces, removing internal quotes to prevent FTS syntax issues
-                return ' '.join(str(item).replace('"', '') for item in data)
-            return data if data else ''
-
-        title = metadata.get('title', '')
-        summary = metadata.get('summary', '')
-        entities = format_for_fts(metadata.get('entities', []))
-        key_phrases = format_for_fts(metadata.get('key_phrases', []))
-        if index_topics:
-            # Topics often carry the conversation-level context (e.g. the group
-            # or activity a fact belongs to) that the memory body omits; folding
-            # them into the existing key_phrases column makes them searchable
-            # without an FTS schema change.
-            topics = format_for_fts(metadata.get('topics', []))
-            if topics:
-                key_phrases = f"{key_phrases} {topics}".strip()
-
-        cursor.execute(
-            '''
-            INSERT INTO memories_fts (rowid, title, summary, entities, key_phrases, memory_text_unweighted)
-            VALUES (?, ?, ?, ?, ?, ?)
-            ''',
-            (memory_id, title, summary, entities, key_phrases, memory_text)
-        )
-
+        memory_id = _insert_memory(conn, discussion_id, memory_text, metadata_json_str, index_topics)
         conn.commit()
         logger.debug(f"Added vector memory for discussion_id {discussion_id} with memory_id {memory_id}")
         return memory_id
 
     except json.JSONDecodeError as e:
-        logger.error(f"Failed to parse metadata JSON: {e}. Content: {metadata_json_str}")
+        logger.error("Failed to parse metadata JSON at line %d, column %d.", e.lineno, e.colno)
         return None
     except Exception as e:
         logger.error(f"Failed to add memory to vector DB for '{discussion_id}': {e}", exc_info=True)
@@ -473,7 +638,7 @@ def search_memories_by_keyword(discussion_id: str, search_query: str, limit: int
 
 
 def get_vector_check_hash_history(discussion_id: str, limit: int = 10,
-                                   api_key_hash: Optional[str] = None) -> List[str]:
+                                   api_key_hash: Optional[str] = None, *, require_read: bool = False) -> List[str]:
     """
     Retrieves a list of the most recent message hashes from the log.
 
@@ -482,12 +647,18 @@ def get_vector_check_hash_history(discussion_id: str, limit: int = 10,
         limit (int): The maximum number of recent hashes to retrieve.
         api_key_hash (str, optional): A 16-char hex hash of the API key for
             per-user directory isolation.
+        require_read (bool): Require a successful read for writers. Defaults to False.
 
     Returns:
-        List[str]: A list of message hashes, ordered from most recent to oldest.
+        List[str]: Hashes from newest to oldest, or an empty list if none are available.
+
+    Raises:
+        OSError: The progress log is unavailable and require_read is True.
     """
     conn = get_db_connection(discussion_id, api_key_hash=api_key_hash)
     if conn is None:
+        if require_read:
+            raise OSError("Cannot open the vector memory progress log.")
         return []
 
     try:
@@ -496,13 +667,15 @@ def get_vector_check_hash_history(discussion_id: str, limit: int = 10,
             '''
             SELECT message_hash FROM vector_memory_hash_log
             WHERE discussion_id = ?
-            ORDER BY timestamp DESC
+            ORDER BY timestamp DESC, id DESC
             LIMIT ?
             ''',
             (discussion_id, limit)
         )
         return [row['message_hash'] for row in cursor.fetchall()]
     except Exception as e:
+        if require_read:
+            raise OSError("Cannot read the vector memory progress log.") from e
         logger.error(f"Failed to get vector check hash history for {discussion_id}: {e}")
         return []
     finally:
@@ -664,7 +837,7 @@ def get_memories_by_ids(discussion_id: str, memory_ids: List[int],
 
 
 def add_vector_check_hash(discussion_id: str, message_hash: str,
-                          api_key_hash: Optional[str] = None):
+                          api_key_hash: Optional[str] = None) -> bool:
     """
     Adds a new processed message hash to the historical log in a transaction.
 
@@ -673,27 +846,24 @@ def add_vector_check_hash(discussion_id: str, message_hash: str,
         message_hash (str): The new hash of the last message processed.
         api_key_hash (str, optional): A 16-char hex hash of the API key for
             per-user directory isolation.
+
+    Returns:
+        bool: True only after committing the bookmark.
     """
     conn = get_db_connection(discussion_id, api_key_hash=api_key_hash)
     if conn is None:
-        return
+        return False
 
     try:
-        timestamp_iso = datetime.datetime.now(datetime.timezone.utc).isoformat()
-
-        conn.execute(
-            '''
-            INSERT INTO vector_memory_hash_log (discussion_id, message_hash, timestamp)
-            VALUES (?, ?, ?)
-            ''',
-            (discussion_id, message_hash, timestamp_iso)
-        )
+        _insert_bookmark(conn, discussion_id, message_hash)
         conn.commit()
         logger.debug(f"Added new vector check hash to log for {discussion_id}")
+        return True
     except Exception as e:
         logger.error(f"Failed to add vector check hash for {discussion_id}: {e}")
         if conn:
             conn.rollback()
+        return False
     finally:
         if conn:
             conn.close()

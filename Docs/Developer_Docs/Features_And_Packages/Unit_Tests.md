@@ -58,8 +58,9 @@ testpaths = Tests
 
 ## 2\. Directory Structure
 
-The `Tests/` directory mirrors the structure of the `Middleware/` source directory. This convention makes it easy to
-locate tests corresponding to a specific module.
+This overview shows selected files. Use `Tests/unit/` for isolated tests and `Tests/integration/`
+for components and synthetic storage. Earlier tests also mirror the `Middleware/` package directly
+under `Tests/`.
 
 ```plaintext
 WilmerAI
@@ -79,7 +80,16 @@ WilmerAI
 │   │   ├── test_instance_global_variables.py
 │   │   └── test_launch_arguments.py
 │   ├── integration/
-│   │   └── test_nested_workflow_cancellation.py
+│   │   ├── conftest.py
+│   │   ├── test_discussion_captions.py
+│   │   ├── test_example_history.py
+│   │   ├── test_memory_maintenance.py
+│   │   ├── test_memory_source_retention.py
+│   │   ├── test_nested_workflow_cancellation.py
+│   │   ├── test_project_manager.py
+│   │   ├── test_response_limits.py
+│   │   ├── test_tabletop_game_master.py
+│   │   └── test_vector_chunk_progress.py
 │   ├── llmapis/
 │   │   ├── conftest.py
 │   │   ├── handlers/
@@ -118,6 +128,11 @@ WilmerAI
 │   │   ├── test_backfill_embeddings.py
 │   │   ├── test_install_requirements.py
 │   │   └── test_launch.py
+│   ├── unit/
+│   │   ├── services/
+│   │   │   └── test_prompt_history_service.py
+│   │   ├── test_buffered_tool_limits.py
+│   │   └── test_discussion_progress.py
 │   ├── utilities/
 │   │   ├── test_config_utils.py
 │   │   ├── test_datetime_utils.py
@@ -133,17 +148,7 @@ WilmerAI
 │   │   ├── test_text_utils.py
 │   │   ├── test_vector_db_utils.py
 │   │   └── test_vector_math_utils.py
-│   ├── workflow_python_scripts/
-│   │   └── _isevendays_mcp_scripts/
-│   │       ├── test_ensure_system_prompt.py
-│   │       ├── test_mcp_prompt_utils.py
-│   │       ├── test_mcp_service_discoverer.py
-│   │       ├── test_mcp_tool_executor.py
-│   │       ├── test_mcp_workflow_integration.py
-│   │       ├── test_sanitize_llm_response.py
-│   │       └── test_workflow_utils.py
 │   ├── workflows/
-│   │   ├── test_game_discussion_paths.py
 │   │   ├── test_shipped_config_integrity.py
 │   │   ├── test_shipped_workflow_state_isolation.py
 │   │   ├── handlers/
@@ -395,9 +400,8 @@ Here is a summary of what each test file is responsible for.
       subprocess or network is used. Covers transport validation/dispatch (stdio/sse/streamable_http), config loading
       by server name, result flattening (structured vs. text content), error wrapping into `MCPToolCallError`, the
       `asyncio.wait_for` timeout bound on a hung handshake, and rejection of path separators (and a `:` drive-letter
-      prefix) in the server name. The transport-dispatch tests bare-`import mcp` (no `importorskip`), so they require
-      the pinned `mcp` package (`mcp==1.28.1`, a hard dependency in `requirements.txt`) to be installed; absent it they
-      error rather than skip.
+      prefix) in the server name. The transport tests import `mcp` directly. Install the version pinned in
+      `requirements.txt` before running them. A missing package causes a test error.
 
 ### **`Tests/scripts/`**
 
@@ -501,8 +505,7 @@ logic you add.
 
 Let's say you've added a new endpoint: `/v1/my_new_endpoint` in a new handler file. Here’s how you would test it.
 
-1. **Create the Test File**: Create a new file in the corresponding `Tests/` directory (e.g.,
-   `Tests/api/handlers/impl/test_my_new_handler.py`).
+1. **Create the Test File**: Put this Flask client test in `Tests/integration/test_my_new_handler.py`.
 
 2. **Write the Test Function**: Define a test function that accepts the `client` and `mocker` fixtures.
 
@@ -519,7 +522,7 @@ Let's say you've added a new endpoint: `/v1/my_new_endpoint` in a new handler fi
 **Example Template:**
 
 ```python
-# In Tests/api/handlers/impl/test_my_new_handler.py
+# In Tests/integration/test_my_new_handler.py
 
 def test_my_new_endpoint_success(client, mocker):
     # 1. Mock the backend gateway to provide a predictable return value
@@ -550,7 +553,7 @@ Additional tests cover failures that simple mock-only assertions can miss:
 - `Tests/services/test_web_page_fetch_service.py`: concurrent pacing and cooldown updates, plus acquisition cleanup.
 - `Tests/utilities/test_atomic_file_writes.py`: partial writes and failed replacement preservation.
 - `Tests/utilities/test_encryption_data_preservation.py`: encryption opt-in, historical ciphertext, incompatible keys, atomic backups, metadata failures, and encrypted short writes.
-- `Tests/workflows/handlers/impl/test_extension_log_redaction.py`: shipped helper logs and exception details, using synthetic content.
+- `Tests/workflows/handlers/impl/test_extension_log_redaction.py`: CurlCommand diagnostics and exception details, using synthetic content.
 - `Tests/workflows/managers/test_discussion_directory_templates.py`: nested format specifications retain request directory scope.
 - `Tests/api/handlers/test_reader_cleanup_redaction.py`: actual Eventlet completion/disconnect with a failing source close, private and ordinary diagnostics, and request release.
 - `Tests/services/test_page_fetch_error_boundaries.py`: real handler/service error envelopes, URL parsing, numeric publisher metadata, robots failure policy and log redaction.

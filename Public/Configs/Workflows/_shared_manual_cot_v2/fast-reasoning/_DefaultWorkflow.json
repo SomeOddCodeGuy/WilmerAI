@@ -2,13 +2,13 @@
   "ThinkingModel": "Fast-Endpoint",
   "ThinkingPreset": "Fast-Endpoint",
   "ThinkingResponseTokenSize": 8096,
-  "MinMessagesToSendThinkingLLM": 10,
-  "MaxTokensToSendThinkingLLM": 15000,
+  "MinMessagesToSendThinkingLLM": 0,
+  "MaxTokensToSendThinkingLLM": 20000,
   "RespondingModel": "Fast-Endpoint",
   "RespondingPreset": "Fast-Endpoint",
   "RespondingResponseTokenSize": 8000,
-  "MinMessagesToSendRespondingLLM": 10,
-  "MaxTokensToSendRespondingLLM": 15000,
+  "MinMessagesToSendRespondingLLM": 0,
+  "MaxTokensToSendRespondingLLM": 20000,
   "nodes": [
     {
       "displayOnlyComment": "Meant for your small and fast general llm. This workflow has a manual chain of thought step for models that lack reasoning, or have broken reasoning",

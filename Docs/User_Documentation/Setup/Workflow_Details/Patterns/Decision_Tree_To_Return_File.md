@@ -1,5 +1,8 @@
 # The Decision Tree to Return a File Pattern
 
+> **Experimental file updates.** The update branch overwrites `document.md` in the discussion directory
+> with model-generated plaintext. Start with a disposable file and keep an independent backup.
+
 ## The problem
 
 You want a file (a document, a log, a snapshot) that stays current across a long conversation. Every turn it might
@@ -9,9 +12,8 @@ need an update, but two naive approaches both fail:
   to touch, and you pay the cost on turns where nothing changed.
 - **Trust the model to remember.** The moment the relevant history scrolls out of the context window, it's gone.
 
-This pattern solves both. It is a [decision tree](Decision_Tree.md) with one extra rule: **every leaf returns the
-file**. State lives on disk; a cheap decider chooses what, if anything, to do to the file; and on a quiet turn the file
-is returned exactly as it was, so there is no opportunity to drift.
+The [decision tree](Decision_Tree.md) loads the current file and asks a model whether to update it.
+The fallback returns the loaded text without rewriting the file.
 
 ## The shape
 
@@ -39,20 +41,16 @@ its own one-job leaf (see the strategy table below).
 
 ## Why each piece is there
 
-- **The decider earns its keep twice.** It skips the expensive update on turns where nothing changed, and, more
-  importantly, its no-change path returns the file *verbatim*, which is what guarantees no drift. Preservation is not
-  something you have to prompt for; it is structural.
-- **A bare answer from a closed set needs no extractor.** `ConditionalCustomWorkflow` matches its `conditionalKey`
-  against the branch keys case-insensitively, so the decider's output feeds it directly. If it ever emits something
-  malformed, no branch matches and it falls through to the default, which is the safe pass-through, so a bad answer
-  costs you a stale file for one turn, never a corrupted one.
+- **Only a matching answer starts an update.** `ConditionalCustomWorkflow` compares the answer with its
+  branch keys case-insensitively. Unrecognized answers use the fallback. A mistaken `YES` still triggers a
+  rewrite, and the model can omit details even in a short document.
 - **The pass-through is a fallback, not a workflow.** Set `"UseDefaultContentInsteadOfWorkflow": "{agent1Output}"` on
   the `ConditionalCustomWorkflow` (where `{agent1Output}` is the loaded file). No second workflow file is needed for
   the "nothing changed" case.
-- **The tree's return value is its last node's output.** A workflow returns the output of its first `returnToUser`
-  node, or its last node if none. Placing the `ConditionalCustomWorkflow` last means the sub-workflow returns either
-  the updated file (from the update child) or the untouched file (from the default); the caller gets the current file
-  content either way.
+- **Return the selected branch.** With no earlier `returnToUser` node, a child returns its last node's
+  output. Place `ConditionalCustomWorkflow` last so the caller receives the branch result.
+- **Check the save separately.** The update child returns the generated text. Its final `StaticResponse`
+  ignores the save status. If later steps depend on persistence, check the status and read the file back.
 
 ## Skeleton
 
@@ -132,17 +130,14 @@ The update child's job is fixed; only *how it writes* changes with the kind of f
 
 | The file is… | Update strategy | `SaveCustomFile` mode | Why |
 |:---|:---|:---|:---|
-| A bounded snapshot ("what's true now") | Re-render the whole thing | `overwrite` | It stays small, so a full rewrite is safe. |
-| An append-only log of discrete entries | Write only the new entry | `append` | Old entries are never touched. Show the log to the decider so it doesn't re-add an entry already present. |
-| A structured/sectioned living document | Re-render, preserving unaffected sections | `overwrite` | Simple, and safe *when a strict decider keeps the document small*. |
-| A flat log needing edits to existing lines | Emit the exact target text and its replacement | `replace` / `remove` | Surgical: nothing unrelated can be dropped, at the cost of the model reproducing the target text exactly. See [SaveCustomFile](../Nodes/SaveCustomFile.md). |
+| A bounded snapshot ("what's true now") | Re-render the whole thing | `overwrite` | A short snapshot is easier to review for omissions. |
+| An append-only log of discrete entries | Write only the new entry | `append` | Appending keeps existing text. Check for duplicates before adding an entry. |
+| A structured/sectioned living document | Re-render, preserving unaffected sections | `overwrite` | Check that the model retained the other sections. |
+| A flat log needing edits to existing lines | Emit the exact target text and its replacement | `replace` / `remove` | Every occurrence is replaced or every matching line removed. Use distinctive text. See [SaveCustomFile](../Nodes/SaveCustomFile.md). |
 
 With more than two branches, each strategy can be its own leaf: a decider that answers `ADD` / `EDIT` / `NOTHING`
 routes to an append child, a replace child, or the pass-through, and no single prompt has to describe more than one
 write discipline.
-
-The recurring safety rule: a **full rewrite is safe only while the document is small**. A snapshot is small by nature;
-a log or ledger is kept small by a strict decider, or is edited surgically instead.
 
 ## Things to get right
 

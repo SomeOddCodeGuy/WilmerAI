@@ -3,7 +3,7 @@
 Wilmer is a passion project, and one that is shared so that everyone can enjoy it. Contributions are always welcome.  
 It's always been the hope that smart folks who have amazing ideas will bring them and make this thing so much better.
 
-Here are some resources to get you start
+Here are some resources to get you started.
 
 * The main [User Documents Readme](/Docs/User_Documentation/README.md) will tell you what this project is all about
 * The [Developer Docs](Docs/Developer_Docs) have a (hopefully) up-to-date breakdown of many features and code sections
@@ -17,13 +17,18 @@ Use Python 3.13.14 or a later 3.13 patch, or 3.14.5 or a later 3.14 patch, and a
 The `.python-version` file records the development default, not the only version that can run the tests. See the
 [test environment setup](Docs/Developer_Docs/Features_And_Packages/Unit_Tests.md#1-environment-setup) for instructions.
 
-Testing is done via Pytest. You can run them by
+Wilmer uses `pytest` for testing.
 
-* pip install -r requirements-test.txt
-* running `pytest --cov=Middleware` to run the full battery of tests
+1. Install the test dependencies with `pip install -r requirements-test.txt`.
+2. Run the tests with `pytest --cov=Middleware`.
 
 ## Submitting a Pull Request
 
+* If you're considering a new feature, especially one that changes how Wilmer works, please open
+  an issue first to discuss the idea. I'd hate for you to spend your free time building something
+  that doesn't fit the direction of the project.
+* Wilmer is a research project. Features may change, be replaced or be removed over time. That
+  includes features contributed by the community.
 * Requests should be targeted. Sweeping PRs of 5 or 6 features, filled with unrelated changes to
   those features, will be almost impossible to code review properly and will be denied (or worse,
   ignored)
@@ -55,10 +60,9 @@ Testing is done via Pytest. You can run them by
 * Middleware is basically src; keep the code in there unless you're adding external scripts,
   like custom python scripts for folks.
 * Match the docstring format
-* Look around; you'll see patterns you can follow. There may be places where the current code doesn't
-  fit its own pattern; that will hopefully be fixed soon. But try to make new code fit it.
-* A lot of stuff here will be spelled out in developer docs.
+* Look around for patterns you can follow. Some parts of the codebase are inconsistent, so check the
+  [Developer Docs](Docs/Developer_Docs) and nearby code for examples.
 
 Thanks so much for contributing! It really means a lot.
 
-- Chris *(SomeOddCodeGuy)*
+- SomeOddCodeGuy

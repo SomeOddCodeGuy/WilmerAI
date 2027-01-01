@@ -1,5 +1,9 @@
 ## The `SaveCustomFile` Node
 
+> **Experimental file writes.** This node writes plaintext and overwrites the target by default. Use a trusted
+> path and test with a disposable file. Back up important data independently before enabling writes. A bug or
+> an overly broad match can remove more text than intended.
+
 ### Overview
 
 The **`SaveCustomFile`** node is a utility node that writes string content to a local text file. This allows you to save
@@ -75,7 +79,7 @@ Each field is explained in detail below.
           entirely. The match is substring-per-line, not exact-line: a short or common `find` value (a bare name that
           also appears inside other entries, for example) removes every line it appears in, in one atomic write. When
           `find` comes from a model output, instruct the model to return the full, distinctive entry text, and branch
-          on the node's reported change count if over-deletion would be costly.
+          on the reported change count for subsequent steps. The count arrives after the edit and cannot undo it.
         * `"trim"` deletes every blank or whitespace-only line from an existing file, leaving the real content lines in
           place. It needs neither `content` nor `find`. Use it to tidy a line-per-entry log that a model has salted with
           stray blank lines (for example, after appending model output that occasionally included empty lines).
@@ -146,8 +150,8 @@ date-based file paths. This is useful for saving session-specific outputs, daily
 * **`{Discussion_Directory}`**: The canonical, optionally API-key-scoped folder for the current discussion. Use this
   for per-discussion files.
 * **`{Discussion_Id}`**: The raw discussion identifier. Do not use it by itself as a storage boundary.
-* **`{YYYY_MM_DD}`**: Today's date in underscore-separated format (e.g., `2025_12_07`). Useful for daily logs.
-* Any other workflow variable (e.g., `{agent1Output}`, custom variables defined in the workflow JSON).
+* **`{YYYY_MM_DD}`**: Today's date in underscore-separated format (e.g., `2026_01_01`). Useful for daily logs.
+* Use only trusted values for the rest of the path. Keep user input and model output out of `filepath`.
 
 #### Example: Saving Per-Conversation Output
 
@@ -174,7 +178,7 @@ resolved path automatically includes its storage scope.
 }
 ```
 
-If today is December 7, 2025, this will save to `/data/reports/2025_12_07_report.txt`.
+If today is January 1, 2026, this will save to `/data/reports/2026_01_01_report.txt`.
 
 #### Example: Surgically Replacing an Entry
 

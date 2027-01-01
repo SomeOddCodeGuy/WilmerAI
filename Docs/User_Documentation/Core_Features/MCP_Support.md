@@ -5,18 +5,10 @@ open protocol Anthropic published for connecting language models and agentic sys
 actions; a growing ecosystem of MCP servers expose filesystems, databases, APIs, and other resources through a
 standardized interface.
 
-WilmerAI offers **two complementary modes** of MCP tool use, sharing one server registry
-(`Public/Configs/MCPServers/`) and one underlying MCP client:
-
-1. **Deterministic: the `MCPToolCall` node.** Performs one specific tool call against one specific server with
-   arguments fixed by the workflow author. The LLM is not in the loop. This matches WilmerAI's broader design
-   philosophy that the workflow author decides what runs and when. Most of this guide documents this node.
-2. **Agentic: the MCP tools workflow.** An agentic loop, expressed entirely in workflow JSON via `PythonModule`
-   nodes, where the **model** discovers the available tools, decides which (if any) to call, and receives the
-   results before responding. Originally contributed by [iSevenDays](https://github.com/iSevenDays); its transport
-   has since been migrated to the official MCP SDK (an external MCPO proxy remains supported as a legacy option).
-   See the [agentic MCP tools guide](../../../Public/workflow_python_scripts/_isevendays_mcp_scripts/README_MCP_TOOLS.md) and the example
-   `isevendays-openwebui-norouting-general-offline-mcp` user/workflow bundle.
+Use the `MCPToolCall` node to invoke one tool on a server in `Public/Configs/MCPServers/`.
+The workflow determines when the node runs and configures its server, tool and arguments.
+For model-selected tools, configure MCP in a compatible frontend or harness. That client manages execution,
+tool visibility and any approval prompts it supports.
 
 -----
 
@@ -26,8 +18,7 @@ Two pieces are required:
 
 1. **The `mcp` Python package.** WilmerAI uses the official MCP Python SDK to talk to MCP servers. It is listed in
    `requirements.txt` and is installed automatically when you install Wilmer's dependencies. If you assembled your
-   environment manually, run `pip install mcp` (any 1.x release should work; the project pins a specific version in
-   `requirements.txt`).
+   environment manually, use the version pinned in `requirements.txt`.
 
 2. **One or more MCP servers** that you intend to call. These can be:
     * A local subprocess (the `stdio` transport), for example a Node-based MCP server installed via `npx`.
@@ -117,7 +108,7 @@ fields are:
   "type": "MCPToolCall",
   "server": "filesystem",
   "tool": "read_file",
-  "arguments": {"path": "/etc/hostname"}
+  "arguments": {"path": "/path/to/allowed/directory/example.txt"}
 }
 ```
 
@@ -128,26 +119,12 @@ including timeout, variable substitution rules, and error handling.
 
 ## Privacy and Security
 
-* **Outbound traffic is limited to what you configure.** For `stdio` servers, the only "network" activity is the
-  subprocess itself. For `sse` and `streamable_http`, the only outbound traffic is the URL you wrote in the server
-  config.
+* **Check the server and tool as well as the connection.** Wilmer starts a local process for `stdio` or connects
+  to the configured URL for `sse` and `streamable_http`. A launcher can download packages, and the server or
+  tool can make its own network calls.
 * **stdio servers run with the privileges of the Wilmer process.** Treat them with the same care you would treat a
   PythonModule script: only run binaries you trust.
 * **Secrets in server configs.** Auth tokens placed in `headers` are stored in plaintext in the server config file.
   Do not commit server configs containing real secrets to source control.
 
------
-
-## Choosing Between the Two Modes
-
-* **Use `MCPToolCall`** when the workflow author knows exactly which tool should run and when. The LLM never decides
-  which tool to call; the call is written into the workflow JSON. It is deterministic, auditable, and cheap: no
-  extra LLM turns are spent on tool selection.
-* **Use the agentic workflow** when the model should decide. The `Public/workflow_python_scripts/_isevendays_mcp_scripts/` integration discovers the tools a
-  conversation mentions, injects their schemas into the system prompt, lets the model emit tool calls, executes
-  them, and feeds the results back for a final response. It costs additional LLM calls per turn and depends on the
-  model reliably emitting the expected JSON, but it handles open-ended "use whatever tool fits" requests that a
-  fixed node cannot. See the [agentic MCP tools guide](../../../Public/workflow_python_scripts/_isevendays_mcp_scripts/README_MCP_TOOLS.md).
-
-Both modes resolve server names against the same `Public/Configs/MCPServers/` registry and execute calls through the
-same in-process MCP client (`MCPClient`), so a server configured once is available to both.
+Thanks to [iSevenDays](https://github.com/iSevenDays) for contributing to WilmerAI.

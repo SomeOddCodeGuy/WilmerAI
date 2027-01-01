@@ -35,10 +35,7 @@ def test_list_tools_invalid_transport_raises(mocker):
 
 
 def test_list_tools_normalizes_to_llm_schema_shape(mocker):
-    """
-    Tests that the SDK's tool list is normalized to the
-    {tool_name: {"llm_schema": {...}}} shape the prompt formatter expects.
-    """
+    """Each tool name maps to its OpenAI-style function schema under llm_schema."""
     # Arrange
     mocker.patch(
         "Middleware.workflows.tools.mcp_client_tool.load_mcp_server_config",
@@ -93,7 +90,7 @@ def test_list_tools_defaults_missing_description_and_schema(mocker):
 def test_list_tools_timeout_raises_clean_error(mocker):
     """
     Tests that a hung list_tools call is bounded by the timeout and surfaces
-    a clean MCPToolCallError naming the operation.
+    a clean MCPToolCallError.
     """
     mocker.patch(
         "Middleware.workflows.tools.mcp_client_tool.load_mcp_server_config",
@@ -120,8 +117,10 @@ def test_list_tools_wraps_transport_errors(mocker):
 
     mocker.patch.object(mcp_client_tool, "_run_list_tools", failing_run_list_tools)
 
-    with pytest.raises(MCPToolCallError, match="srv.list_tools.*connection refused"):
+    with pytest.raises(MCPToolCallError, match="MCP call failed") as error:
         MCPClient().list_tools("srv")
+    assert "connection refused" not in str(error.value)
+    assert error.value.node_output == "MCP call to 'srv.list_tools' failed: connection refused"
 
 
 # ---------------------------------------------------------------------------

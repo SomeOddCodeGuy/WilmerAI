@@ -572,6 +572,17 @@ class TestProcessStreamDataToolCalls:
         result = handler._process_stream_data(data_str)
         assert result['tool_calls'][0]['function']['arguments'] == '{}'
 
+    def test_token_limit_keeps_text_without_releasing_an_ollama_tool_call(self, mock_handler_config):
+        """A capped final message can contain a complete-looking call."""
+        data = {
+            "message": {"content": "Partial", "tool_calls": [{"function": {"name": "check", "arguments": {}}}]},
+            "done": True,
+            "done_reason": "length",
+        }
+        handler = OllamaChatHandler(**mock_handler_config, stream=True)
+        assert handler._process_stream_data(json.dumps(data)) == {"token": "Partial", "finish_reason": "length"}
+        assert handler._parse_non_stream_response(data) == "Partial"
+
     def test_stream_done_chunk_with_tool_calls(self, mock_handler_config, mocker):
         """
         A single chunk carrying both 'done': true and tool_calls should yield

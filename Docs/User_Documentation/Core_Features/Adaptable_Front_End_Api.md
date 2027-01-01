@@ -42,10 +42,8 @@ This is a widely adopted standard and provides significant flexibility. By point
 WilmerAI's address, you can use the following endpoints:
 
 * **`/v1/chat/completions`**: The primary endpoint for chat-based interactions. It supports message histories with
-  roles (`user`, `assistant`). Supports cancellation via client disconnection (close the HTTP connection to stop
-  the request).
-* **`/v1/completions`**: The legacy endpoint for single-prompt text completion. Supports cancellation via client
-  disconnection.
+  roles (`user`, `assistant`). Closing the connection can trigger cancellation during streaming.
+* **`/v1/completions`**: The legacy endpoint for single-prompt text completion. Streaming uses the same cancellation handling.
 * **`/v1/models`**: Allows clients to query for a list of available models, which can be configured within WilmerAI.
 
 ### Ollama API Compatibility
@@ -55,9 +53,8 @@ For users whose tools and scripts are already integrated with the Ollama ecosyst
 * **`/api/chat`**: The standard endpoint for Ollama chat models.
 * **`/api/generate`**: Used for direct text generation with a single prompt.
 * **`/api/tags`**: Provides a list of available models, mirroring the behavior of a local Ollama server
-* **`DELETE /api/chat`** and **`DELETE /api/generate`**: Cancel an in-progress request by sending a DELETE request with
-  a JSON body containing `{"request_id": "your-request-id"}`. This immediately stops the request, even during prompt
-  processing or streaming responses.
+* **`DELETE /api/chat`** and **`DELETE /api/generate`**: Request cancellation with the JSON body
+  `{"request_id": "your-request-id"}`. An in-flight backend call may take time to stop.
 
 -----
 
@@ -67,14 +64,12 @@ The following features of the WilmerAI engine are available regardless of the AP
 
 ### Streaming and Non-Streaming Responses
 
-Include the standard `stream=true` parameter in your API call to receive a token-by-token response, which is useful for
-interactive chat applications. If `stream=false` (or omitted), WilmerAI will wait for the full response and return it in
-a single block.
+Set `"stream": true` for a streamed response or `"stream": false` for a single reply. The default is
+`false` for `/v1/chat/completions` and `true` for `/v1/completions`, `/api/chat` and `/api/generate`.
 
 ### Stateful Conversation Memory
 
-WilmerAI can track conversation history across multiple requests. To enable this, include the `[DiscussionId]` tag
-anywhere in your API call.
+For workflows that use persistent memory, include a `[DiscussionId]` tag in the message text.
 
 For example:
 
@@ -90,25 +85,22 @@ For example:
 }
 ```
 
-WilmerAI will use this ID to load and save conversational memory, summaries, and other stateful data associated with
-that specific chat.
+Keep the ID stable across requests for the same chat. The workflow determines which memories, summaries
+or other state to load and save.
 
 ### Per-User Encryption and Data Isolation
 
-If your client sends an `Authorization: Bearer <key>` header with its requests, WilmerAI will store discussion files
-in an isolated, per-key directory. If `encryptUsingApiKey` is enabled in the user config, files will also be encrypted
-at rest. This allows multiple users or applications to share a single WilmerAI instance securely. See the **Per-User
-Encryption** guide for details.
+An `Authorization: Bearer <key>` header selects a directory for built-in discussion files. It does not authenticate
+the caller. **Experimental** encryption with `encryptUsingApiKey` covers supported discussion JSON and built-in state
+documents on write. SQLite and custom text files remain readable. Before enabling encryption, make an independent
+backup and keep the original key and exact workflow selection. See [Per-User Encryption](Per_User_Encryption.md).
 
 ### Request Cancellation and Idempotent Retries
 
-WilmerAI cancels backend generation when the requesting client goes away. If your client closes the HTTP connection
-of a `/v1/chat/completions` (or `/v1/completions`) request, whether mid-stream or before the first token has been
-sent, WilmerAI stops the associated backend generation and frees the slot it held. There is nothing to configure;
-this happens for every client. (Ollama clients can additionally cancel explicitly with `DELETE /api/chat` or
-`DELETE /api/generate`, described above.)
+A detected streaming disconnect requests cancellation. Detection can be delayed while a backend call is blocked.
+Non-streaming requests have no general disconnect watcher. Ollama clients can also use the DELETE endpoints above.
 
-To make retries safe on a single-GPU backend, a client may send an idempotency header:
+For OpenAI-compatible retries, a client can send this optional header:
 
 ```
 X-Idempotency-Key: 9f6c1c1e-8e42-4a6f-b1a2-3c4d5e6f7a8b
@@ -123,15 +115,13 @@ The contract is:
   that closed with no HTTP response). Never retry once tokens have begun arriving; replaying a half-delivered
   stream corrupts the transcript.
 
-When WilmerAI receives a request whose key matches one that is still in flight, it treats the original as
-abandoned: it cancels that original's backend generation immediately and serves the new request fresh. It never
-splices or replays the old generation into the new response. This means a retry does not double-generate on the
-backend. The header is optional: a client that omits it behaves exactly as before, protected by the
-disconnect-cancellation above.
+If the key still identifies an in-flight request, WilmerAI requests cancellation of that attempt and starts a
+fresh response. The backend may still be processing the earlier request. The key does not undo workflow actions
+or replay a saved response.
 
 The idempotency key is applied to the OpenAI-compatible completion endpoints (`/v1/chat/completions` and
 `/v1/completions`). Keys are only meaningful within a single running WilmerAI instance; they are not persisted
-across restarts.
+across restarts. Requests with different API keys use separate scopes. Clients without a key share one scope.
 
 ### Access to Complex Workflows
 

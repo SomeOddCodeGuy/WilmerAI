@@ -1,10 +1,13 @@
 import copy
+import json
 from unittest.mock import Mock, patch, ANY
 
 import pytest
 
 from Middleware.exceptions.early_termination_exception import EarlyTerminationException
+from Middleware.models.generated_text import CappedText
 from Middleware.services.llm_service import LlmHandlerService
+from Middleware.workflows.handlers.impl.sub_workflow_handler import SubWorkflowHandler
 from Middleware.workflows.managers.workflow_variable_manager import WorkflowVariableManager
 from Middleware.workflows.models.execution_context import ExecutionContext, NodeExecutionInfo
 from Middleware.workflows.processors.workflows_processor import WorkflowProcessor
@@ -118,6 +121,54 @@ def workflow_processor_factory(mock_llm_handler_service, mock_workflow_variable_
 
 class TestWorkflowProcessorExecution:
     """Tests the main execute() method and overall orchestration."""
+
+    @pytest.mark.parametrize("api_type", [None, "openaichatcompletion", "ollamaapichat"])
+    @pytest.mark.parametrize("body", ["", "fallback text"])
+    def test_missing_route_stops_dependent_step_and_allows_later_fallback(
+            self, workflow_processor_factory, mock_node_handlers, mock_workflow_variable_service,
+            mock_llm_handler_service, mocker, api_type, body):
+        """Resume with a configured fallback and expose only client-formatted replies."""
+        stream = api_type is not None
+        mocker.patch("Middleware.common.instance_global_variables.get_api_type", return_value=api_type)
+        mocker.patch("Middleware.workflows.streaming.response_handler.get_is_chat_complete_add_user_assistant",
+                     return_value=False)
+        mocker.patch("Middleware.api.api_helpers.get_model_name", return_value="sample")
+        mocker.patch("Middleware.utilities.streaming_utils.time.sleep")
+        manager = mock_node_handlers["CustomWorkflow"].workflow_manager
+        mock_node_handlers["ConditionalCustomWorkflow"] = SubWorkflowHandler(manager, mock_workflow_variable_service)
+        mock_workflow_variable_service.apply_variables.side_effect = lambda value, context: value
+        route = {"type": "ConditionalCustomWorkflow", "conditionalKey": "selected",
+                 "conditionalWorkflows": {"selected": None}}
+        processor = workflow_processor_factory([route, {"type": "Tool"}], stream=stream)
+
+        with pytest.raises(ValueError, match="conditionalWorkflows") as error:
+            list(processor.execute())
+        assert "selected" not in str(error.value)
+        mock_node_handlers["Tool"].handle.assert_not_called()
+        manager.run_custom_workflow.assert_not_called()
+
+        route.update(UseDefaultContentInsteadOfWorkflow=body, conditionalWorkflows={"selected": None, "Default": "Child"},
+                     returnToUser=True)
+        retry = workflow_processor_factory([route, {"type": "Tool"}], stream=stream)
+        chunks = list(retry.execute())
+        manager.run_custom_workflow.assert_not_called()
+        mock_llm_handler_service.load_model_from_config.assert_not_called()
+        assert mock_node_handlers["Tool"].handle.call_args.args[0].agent_outputs["agent1Output"] == body
+        if not stream:
+            assert chunks == [body]
+        elif api_type == "openaichatcompletion":
+            assert chunks[-1] == "data: [DONE]\n\n"
+            assert all(chunk.startswith("data: ") and chunk.endswith("\n\n") for chunk in chunks[:-1])
+            choices = [json.loads(chunk[6:])["choices"][0] for chunk in chunks[:-1]]
+            assert choices[-1]["finish_reason"] == "stop"
+            assert all(choice["finish_reason"] is None for choice in choices[:-1])
+            assert "".join(choice["delta"].get("content", "") for choice in choices) == body
+        else:
+            assert all(chunk.endswith("\n") for chunk in chunks)
+            events = [json.loads(chunk) for chunk in chunks]
+            assert events[-1]["done"] is True and events[-1]["done_reason"] == "stop"
+            assert all(event["done"] is False for event in events[:-1])
+            assert "".join(event["message"]["content"] for event in events) == body
 
     def test_execute_single_node_non_streaming(self, workflow_processor_factory, mock_node_handlers):
         """Verifies the execution of a simple, single-node workflow (non-streaming)."""
@@ -410,6 +461,17 @@ class TestWorkflowProcessorHelpers:
         """Tests the logic for reconstructing group chat messages for non-streaming responses."""
         processor = workflow_processor_factory(configs=[])
         assert processor._reconstruct_non_streaming(llm_output, gen_prompt) == expected
+
+    def test_reconstruction_preserves_output_limit(self, workflow_processor_factory, mock_node_handlers):
+        """Keep a capped reply available without reporting a completed generation."""
+        processor = workflow_processor_factory(
+            configs=[{"type": "Standard", "useGroupChatTimestampLogic": True}],
+            messages=[{"role": "user", "content": "Editor:"}],
+        )
+        mock_node_handlers["Standard"].handle.return_value = CappedText("  First draft")
+        reply, = processor.execute()
+        assert reply == "Editor: First draft"
+        assert isinstance(reply, CappedText)
 
 
 class TestEndpointAndPresetVariableSubstitution:
@@ -1253,7 +1315,31 @@ class TestToolCallDictResult:
 
 
 class TestLowercaseToolCallFunctionNames:
-    """Tests for the lowercaseToolCallFunctionNames node config option in non-streaming mode."""
+    """Check tool name formatting for buffered and streamed replies."""
+
+    @pytest.mark.parametrize("stream", [False, True])
+    def test_preserves_pinned_name(self, workflow_processor_factory, mock_node_handlers, mocker, stream):
+        """Respect the exact function name selected by the client.
+
+        Args:
+            stream (bool): Whether to return tool calls as chat completion chunks.
+        """
+        mocker.patch("Middleware.common.instance_global_variables.get_api_type", return_value="openaichatcompletion")
+        mocker.patch("Middleware.workflows.streaming.response_handler.get_is_chat_complete_add_user_assistant",
+                     return_value=False)
+        pin = {"type": "function", "function": {"name": "ReadFile"}}
+        processor = workflow_processor_factory(
+            configs=[{"type": "Standard", "allowTools": True, "lowercaseToolCallFunctionNames": True}],
+            stream=stream, tools=[pin], tool_choice=pin,
+        )
+        call = {"id": "call_1", "type": "function", "function": {"name": "ReadFile", "arguments": "{}"}}
+        response = {"tool_calls": [call], "finish_reason": "tool_calls"}
+        mock_node_handlers["Standard"].handle.return_value = (item for item in [response]) if stream else response
+        result = list(processor.execute())[0]
+        if stream:
+            result = json.loads(result.removeprefix("data: "))["choices"][0]["delta"]
+        assert result["tool_calls"][0]["function"]["name"] == "ReadFile"
+        assert processor.configs[0]["lowercaseToolCallFunctionNames"] is True
 
     def test_lowercases_tool_call_names_when_enabled(self, workflow_processor_factory, mock_node_handlers):
         """Tool call function names should be lowercased when the flag is true."""

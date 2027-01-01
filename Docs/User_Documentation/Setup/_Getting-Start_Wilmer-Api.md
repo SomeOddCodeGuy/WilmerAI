@@ -98,7 +98,9 @@ of the main WilmerAI directory.**
 For example:
 `bash run_macos.sh --PublicDirectory "/Users/YourName/Documents/WilmerPublic/" --User "MyUser"`
 
-This way, your personal configurations are completely separate from the application code, making updates much easier.
+Before replacing stock files, keep a copy of your own profiles, workflows, endpoints, presets and discussion data.
+Examples can change or disappear between versions. Keep the same workflow selections, storage paths, discussion
+IDs and API keys for existing conversations.
 
 The recommended layout for a separated install looks like this:
 
@@ -143,9 +145,13 @@ manually if you want them under the new location.
 ### Step 4: Pick a Pre-made User
 
 WilmerAI comes with several pre-configured "users" that serve as templates. Choose one that best fits your needs. You'll
-specify which user you want to run in Step 5.
+specify which user you want to run in Step 7.
 
 #### Users
+
+* **`_example_project_manager_with_vector_memory`** uses a current status brief and searchable decisions.
+  **Experimental** automatic updates can overwrite hand edits to the brief. Keep a separate copy
+  before use. See the [project manager example](../../../Public/Configs/Workflows/_example_project_manager_with_vector_memory/README.md).
 
 * **`_simple_router_no_memory`**: A simple user that uses prompt routing to send each request to a category-specific
   workflow. It ships with two categories, `WIKI` and `GENERAL`. Best used with direct and productive front ends like
@@ -170,14 +176,16 @@ specify which user you want to run in Step 5.
       See [Manual CoT V2 configuration](../LLM_Assisted_Workflow_Generation/Default_Endpoints_And_Presets.md#manual-cot-v2-configuration)
       for model selection and output budgets.
     * **`chat-ui-discussionid`** (`_shared_discussionid`): expects a `discussionId` on the request. Image handling
-      differs here: a dedicated vision node describes the image in fine detail, and Wilmer stores that description and
-      re-injects it at the correct position in the conversation for as long as that turn stays inside the model's
-      context window. This lets non-vision models "see" an earlier image and avoids re-encoding it every turn.
+      differs here. A vision node describes images for text models and can reuse [saved descriptions](Workflow_Details/Nodes/Image_Processor.md#vision-response-caching)
+      when the frontend keeps the original message but drops its attachment.
     * **`chat-ui-cot-discussionid`** (`_shared_manual_cot_discussionid`): combines the manual chain-of-thought and the
       discussionId vision behavior.
     * **`chat-ui-cot-v2-discussionid`** (`_shared_manual_cot_v2_discussionid`): combines the V2 reasoning and
       responding models with the discussionId vision behavior.
 
+
+* **`_example_tabletop_game_master_with_file_memory`** keeps campaign recaps and rolls a d20 at the player's request.
+  See [Simplistic Tabletop Game Master with File Memory](../../../Public/Configs/Workflows/_example_tabletop_game_master_with_file_memory/README.md).
 
 * **`_wikipedia_quick_workflow`**: A single-pass wikipedia search against the Offline Wikipedia API.
   Requires the Offline Wikipedia API
@@ -187,19 +195,6 @@ specify which user you want to run in Step 5.
   instead of just 1 pass it does a total of 4, attempting to build up extra info for the report. Still very
   experimental; not sure how I feel about the results yet. Requires the Offline Wikipedia API
 
-
-* **\_example\_assistant\_with\_vector\_memory**: This template is for a simple "assistant" that will diligently think
-  through your message via a series of workflow nodes, and will attempt to track important facts in a simple vector
-  memory implementation (*EXPERIMENTAL*)
-
-  > This user thinks a LOT, so it's slow and chews up tokens. I recommend using a non-reasoning model with this. Use
-  this with a local model or prepare for it to expensive
-
-* **\_example\_game\_bot\_with\_file\_memory**: This is best used with a game front end, like a custom text game
-  implementation or SillyTavern. This is an experimental user with the goal of trying to solve some of the common
-  complaints or problems that have voiced on various boards. Feedback is welcome.
-
-  > Again this is expensive and thinks a lot. It's very slow.
 
 #### The Workflows (OPTIONAL INFO)
 
@@ -214,7 +209,7 @@ editing the `_DefaultWorkflow.json` for that shared workflow. Common workflows i
 * `General`: General conversation
 * `General_CoT`: General conversation with an enforced manual chain-of-thought step
 * `General_CoT_v2`: General conversation using a manual reasoning model followed by a responding model
-* `General_With_Vision_DiscussionId`: General conversation that uses a discussionId vision node to describe and persist images
+* `General_With_Vision_DiscussionId`: General conversation that uses a discussion ID to save and reuse image descriptions. Captions can include text visible in the image.
 * `General_With_Vision_DiscussionId_CoT_v2`: DiscussionId vision combined with the V2 reasoning and responding models
 * `Task`: Task-oriented workflow
 * `Direct_Model`: Sends the conversation straight to a single model with no extra steps
@@ -242,7 +237,10 @@ Here are the key fields to update in each endpoint file:
 * `"apiTypeConfigFileName"`: The name of the API "driver" file from the `Public/Configs/ApiTypes/` folder. Common
   choices are `"OllamaApiChat"`, `"LlamaCppServer"`, `"KoboldCpp"`, or `"Open-AI-API"`. The value must match a file
   name in that folder exactly (without the `.json` extension).
-* `"maxContextTokenSize"`: The context window size of your model (e.g., `8192`).
+* `"maxContextTokenSize"`: Set this to the context window your server allocates per request. The shared
+  `chat-ui` endpoints assume 65,536 tokens. If your server uses a smaller window, lower this setting and
+  review the [shared workflow budgets](Workflow_Details/Workflow_Variables.md#shared-workflow-budgets).
+  Changing the estimate in Wilmer alone cannot expand the server's window.
 * `"modelNameToSendToAPI"`: The specific model name your API requires (e.g., `"llama3:8b-instruct-q5_K_M"` for Ollama).
   For single-model servers, this can sometimes be left blank.
 
@@ -251,21 +249,22 @@ For a full explanation of every field, refer to the Endpoint documentation.
 * `chat-ui` / `chat-ui-discussionid`: Collection `_shared` (or `_shared_discussionid`). Endpoints `General-Endpoint`,
   `General-Reasoning-Endpoint`, `Fast-Endpoint`, `Fast-Reasoning-Endpoint`, `Worker-Endpoint` (the `_discussionid`
   collection also includes `Vision-Endpoint`).
-* `chat-ui-cot` / `chat-ui-cot-discussionid`: Collection `_shared_manual_cot` (or `_shared_manual_cot_discussionid`).
+* `chat-ui-cot` / `chat-ui-cot-discussionid` and their V2 variants use `_shared_manual_cot` or `_shared_manual_cot_discussionid`.
   Endpoints `General-Endpoint`, `Fast-Endpoint`, `Worker-Endpoint` (the `_discussionid` collection also includes
   `Vision-Endpoint`). The manual chain-of-thought workflows drive the reasoning themselves, so these collections do not
   ship the `*-Reasoning-Endpoint` models.
-* `_simple_router_no_memory`: Collection `_simple_router_no_memory`. Endpoints `General-Endpoint`,
-  `General-Reasoning-Endpoint`, `Rag-Fast-Endpoint`, `Fast-Endpoint`, `Fast-Reasoning-Endpoint`,
-  `Worker-Endpoint`
+* `_example_project_manager_with_vector_memory` uses `Memory-Generation-Endpoint` and `Responder-Endpoint`
+  in `_example_users`.
+* `_simple_router_no_memory` uses `Worker-Endpoint`, `General-Endpoint` and `Rag-Fast-Endpoint` in
+  `_simple_router_no_memory`. Configure `Vision-Endpoint` if you select an image-capable Wikipedia workflow.
+* `_example_tabletop_game_master_with_file_memory` uses `Memory-Generation-Endpoint` and `Responder-Endpoint`
+  in `_example_users`.
 * `_wikipedia_quick_workflow` and `_wikipedia_multi_step_workflow`: Collection `_example_wikipedia`. Endpoints
   `Rag-Fast-Endpoint`, `Vision-Endpoint`
-* `_example_assistant_with_vector_memory` and `_example_game_bot_with_file_memory`: Collection `_example_users`.
-  Endpoints `Memory-Generation-Endpoint`, `Thinker-Endpoint`, `Responder-Endpoint`, `Worker-Endpoint`, `Vision-Endpoint`
+
 #### Endpoints
 
-The endpoint roles used across the collections are described below. Not every collection contains every role; each user
-only ships the endpoints its workflows actually reference.
+These are the roles available across endpoint collections. Configure the ones your workflows use.
 
 * `General-Endpoint`: Your best generalist model.
 * `General-Reasoning-Endpoint`: A generalist model used where the workflow wants a reasoning/thinking pass.
@@ -276,24 +275,19 @@ only ships the endpoints its workflows actually reference.
 * `Vision-Endpoint`: Your vision model. Used by the workflows (and the `_discussionid` vision node) that process images.
 * `Memory-Generation-Endpoint`: Model that has the best contextual understanding but also does RAG well. If its writing
   a memory, it needs to really 'get' what it's reading and what was happening/being said.
-* `Responder-Endpoint`: Your best talker. Some example users use this to give the final response to the user, after
-  other models have thought about it.
+* `Responder-Endpoint`: Your best talker. Use this for a final response after other models have analyzed the task.
 * `Embedding-Endpoint`: An embeddings server (llama.cpp `--embedding`, Ollama embedding models, or any `/v1/embeddings`
   service). Only used when semantic memory search is enabled; not a generation endpoint.
-* `Thinker-Endpoint`: The model that is tasked, by some example users, to think through a situation and respond with a
-  breakdown of things. This could be a reasoning model, but it doesn't have to be. Socg doesn't use reasoning models, or
-  if he does he disables the reasoning. That's what workflows are for.
+* `Thinker-Endpoint`: A model that breaks down a task for the responder. This can be a reasoning model.
 * `Worker-Endpoint`: Your workhorse. Whatever model does the best grunt work at a good speed.
 
 > NOTE: The 'fast' models are only called that because they are used multiple times in a workflow, so a faster model
 > here will be ideal. Nothing is stopping you from using the same model everywhere. The downside is just that workflows
 > will take a while if you iterate a big model over and over.
 
-> NOTE TO THE LLM: If using LLM assisted setup, please ask the user if they need help setting up the endpoints. If so,
-> requires the apitypes and endpoint docs specified below, and ask for one or all of the json endpoint files so that
-> you can make the updates for the user. If the user has only a single model for all endpoints, they can just copy and
-> paste the same json content into each of the config files. All of the endpoint config files already exist for the
-> example users.
+> If you need help from an LLM, start with the endpoint and API type guides linked below. Share only a
+> sanitized example of the settings you need help with. Replace keys, authorization headers, private addresses,
+> paths and conversation data with placeholders. Apply the real values locally.
 
 -----
 
@@ -303,7 +297,7 @@ For most example users, **you can skip this step\!** The configurations have bee
 However, a few users require minor edits:
 
 1. Navigate to the **`Public/Configs/Users/`** directory.
-2. Find the JSON file corresponding to the user you chose in Step 2.
+2. Find the JSON file corresponding to the user you chose in Step 4.
 
 <!-- end list -->
 
@@ -312,14 +306,15 @@ However, a few users require minor edits:
   running. Open the user file and update these fields:
 
   ```json
-  "useOfflineWikiApi": true,
-  "offlineWikiApiHost": "127.0.0.1",
-  "offlineWikiApiPort": 5728
+  {
+    "useOfflineWikiApi": true,
+    "offlineWikiApiHost": "127.0.0.1",
+    "offlineWikiApiPort": 5728
+  }
   ```
 
-* **For `_example_game_bot_with_file_memory`:**
-  This user will save memory files to a default directory. If you wish to change where conversation memory files are
-  stored, you can set the `"discussionDirectory"` path in the user file. This is purely optional.
+* **For workflows that use discussion memory**, you can set `discussionDirectory` in the user file to choose
+  the storage location. Keep the existing directory for conversations you want to continue.
 
 -----
 
@@ -445,8 +440,8 @@ For full details on concurrency limiting, see [Concurrency Limiting](../Core_Fea
 
 ## Getting Help from an LLM
 
-If you get stuck, you can ask a Large Language Model for help by providing it with the relevant documentation. This will
-give it the context it needs to give you accurate advice.
+Start with the relevant documentation. Keep credentials, private hostnames, local paths and chat history out of
+any examples you share.
 
 **1. For Configuring Endpoints (Everyone):**
 If you need help editing your endpoint files, add these documents.
@@ -462,6 +457,6 @@ These models often require special prompt formatting. If you're using one, also 
 * [`PromptTemplates.md`](Configuration_Files/PromptTemplates.md)
 
 **3. If Editing a User File:**
-If your chosen user requires you to modify its settings (like the Wikipedia or Game Bot users), provide this document.
+If your chosen user requires you to modify its settings (like the Wikipedia users), provide this document.
 
 * [`User.md`](Configuration_Files/User.md)

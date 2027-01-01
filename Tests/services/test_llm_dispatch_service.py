@@ -1800,7 +1800,7 @@ class TestDispatchPreSendClampIntegration:
 
     def test_chat_authored_prompt_never_truncated(self, mock_context, caplog):
         """A chat node whose authored prompt overflows the window is sent INTACT, never
-        silently truncated; a warning is logged instead (hard failure beats sabotage)."""
+        silently truncated; a warning is logged instead."""
         mock_context.llm_handler.takes_message_collection = True
         self._set_endpoint(mock_context, window=1000, n_predict=100)
         big = " ".join(f"w{i}" for i in range(3000))
@@ -1933,13 +1933,11 @@ class TestDispatchPreSendClampIntegration:
 
 
 class TestPromptIntegrityBattery:
-    """Exhaustive battery proving the operator's authored content holds firm across
-    the clamp/level matrix. Covers handoff invariants C (systemPrompt never
-    truncated), E (clamp OFF is byte-for-byte pre-feature), F (conservative ==
-    baseline), H (the level scales the conversation budget, monotonically), and I
-    (the endpoint window sent to the backend is never scaled by the level). The
-    sacred rule under test: Wilmer may drop whole oldest CONVERSATION messages, but
-    must NEVER alter the authored prompt/systemPrompt."""
+    """Check how estimation levels affect the conversation budget.
+
+    Trimming may drop whole messages from the oldest end. The authored prompt,
+    system prompt and endpoint context window must stay intact.
+    """
 
     # --- helpers -------------------------------------------------------------
     def _eight_user_messages(self):
@@ -1971,7 +1969,6 @@ class TestPromptIntegrityBattery:
         conversation = mock_context.llm_handler.llm.get_response_from_llm.call_args[1]["conversation"]
         return [m["content"] for m in conversation if m["role"] != "system"]
 
-    # --- C: systemPrompt is never truncated ----------------------------------
     def test_chat_huge_system_prompt_preserved_intact(self, mock_context):
         """A system prompt far larger than the window is kept WHOLE as the leading
         system message (its tokens are budgeted out, never chopped)."""
@@ -2004,10 +2001,8 @@ class TestPromptIntegrityBattery:
         sent_system = mock_context.llm_handler.llm.get_response_from_llm.call_args[1]["system_prompt"]
         assert sent_system == big_system
 
-    # --- E: clamp OFF is byte-for-byte pre-feature behavior -------------------
     def test_clamp_off_absent_chat_no_trim_no_warning(self, mock_context, mocker, caplog):
-        """Flag absent: even with a tiny window, NOTHING is trimmed and nothing is
-        logged (the clamp is the master switch; off means let the chips fall)."""
+        """An absent clamp flag leaves the conversation intact without trim warnings."""
         self._setup_level_case(mock_context, mocker, level=None, clamp=False)
         with caplog.at_level("WARNING"):
             LLMDispatchService.dispatch(context=mock_context)
@@ -2024,7 +2019,7 @@ class TestPromptIntegrityBattery:
     def test_clamp_off_does_not_scale_doer_cap(self, mock_context, mocker):
         """With the clamp OFF, a non-conservative endpoint level is INERT: the doer
         cap (lastMessagesToSendInsteadOfPromptMaxTokenSize) is applied at its RAW
-        value, not level-scaled (handoff Q1)."""
+        value, not level-scaled."""
         mock_context.llm_handler.takes_message_collection = True
         mock_context.llm_handler.llm.endpoint_file = {
             "maxContextTokenSize": 1000, "wilmerContextEstimationLevel": "xaggressive"}
@@ -2052,7 +2047,6 @@ class TestPromptIntegrityBattery:
         assert conversation[-1]["content"] == big
         assert not caplog.records
 
-    # --- F: conservative == baseline (absence behaves as conservative) --------
     def test_absent_level_equals_conservative(self, mock_context, mocker):
         """Clamp ON with no level set keeps the same messages as an explicit
         conservative level (both 1.0): the default is a true no-op on the budget."""
@@ -2065,7 +2059,6 @@ class TestPromptIntegrityBattery:
         LLMDispatchService.dispatch(context=mock_context)
         assert self._body(mock_context) == ["u6", "u7"]
 
-    # --- H: the level scales the conversation budget, monotonically -----------
     @pytest.mark.parametrize("level,kept", [
         ("conservative", 2),
         ("balanced", 4),
@@ -2091,7 +2084,6 @@ class TestPromptIntegrityBattery:
         assert counts == sorted(counts)
         assert counts[0] < counts[-1]  # the knob demonstrably reclaims window
 
-    # --- I: the endpoint window forwarded to the backend is never scaled ------
     def test_level_does_not_mutate_endpoint_window(self, mock_context, mocker):
         """The level scales Wilmer's INTERNAL budget only; it must never change the
         maxContextTokenSize value (which is what the backend receives as
@@ -2102,9 +2094,7 @@ class TestPromptIntegrityBattery:
 
 
 class TestTrimBudgetBoundariesAdversarial:
-    """Adversarial boundary tests for the core conversation-trim primitive
-    `_trim_messages_to_token_budget`, the sacred path. Conversation content is
-    NEVER truncated; whole oldest messages drop; the newest is always kept whole."""
+    """Trimming removes whole older messages and keeps the newest message intact."""
 
     OVERHEAD = _CLAMP_PER_MESSAGE_OVERHEAD_TOKENS  # per-message framing cost (8)
 
@@ -2419,7 +2409,7 @@ class TestAppendNativeToolExchangeDispatch:
         assert conversation[-1] == TOOL_EXCHANGE_MESSAGES[2]
 
 
-# --- Test Suite for tool enforcement via structured output (consumer 1) ---
+# --- Test Suite for tool enforcement via structured output ---
 
 ENFORCE_TOOLS = [{
     "type": "function",
@@ -2519,10 +2509,28 @@ class TestToolEnforcementDispatch:
     def test_native_dict_result_passes_through(self, mock_context):
         # A backend that natively enforced and parsed returns a dict already.
         ctx = self._enforce_context(mock_context)
-        native = {"content": "", "tool_calls": [{"id": "x"}], "finish_reason": "tool_calls"}
+        call = {"id": "x", "type": "function",
+                "function": {"name": "generate_image", "arguments": '{"prompt": "wizard"}'}}
+        native = {"content": "", "tool_calls": [call], "finish_reason": "tool_calls"}
         ctx.llm_handler.llm.get_response_from_llm.return_value = native
 
         assert LLMDispatchService.dispatch(context=ctx) is native
+
+    @pytest.mark.parametrize("unexpected", [
+        {"id": "x"},
+        {"id": "x", "type": "function", "function": {"name": "other", "arguments": "{}"}},
+    ])
+    def test_native_dict_cannot_override_pin(self, mock_context, unexpected):
+        ctx = self._enforce_context(mock_context)
+        ctx.tools.append({"type": "function", "function": {"name": "other"}})
+        native = {"content": "Available text", "tool_calls": [unexpected], "finish_reason": "tool_calls"}
+        send = ctx.llm_handler.llm.get_response_from_llm
+        send.side_effect = [native, native, VALID_CALL_JSON]
+
+        assert LLMDispatchService.dispatch(context=ctx) == "Available text"
+        assert send.call_count == 2
+        completed = LLMDispatchService.dispatch(context=ctx)
+        assert completed["tool_calls"][0]["function"]["name"] == "generate_image"
 
     def test_streaming_buffers_and_emits_tool_call_chunks(self, mock_context):
         ctx = self._enforce_context(mock_context)
@@ -2579,8 +2587,7 @@ class TestToolEnforcementDispatch:
         assert ctx.llm_handler.llm.get_response_from_llm.call_count == 1
 
     def test_authored_prompt_node_also_engages(self, mock_context):
-        # Consumer 1 is mode-independent on the chat branch: an authored-prompt
-        # responder (e.g. Task.json) gets the same enforcement.
+        # Tool enforcement also applies to a chat responder with an authored prompt.
         ctx = self._enforce_context(mock_context)
         ctx.config["prompt"] = "Do the task: respond to the conversation."
         ctx.llm_handler.llm.get_response_from_llm.return_value = VALID_CALL_JSON
@@ -2593,7 +2600,7 @@ class TestToolEnforcementDispatch:
 
 
 class TestNodeStructuredOutputDispatch:
-    """Author-declared structuredOutputFile on a node (consumer 2)."""
+    """Author-declared structuredOutputFile on a node."""
 
     def _node_schema_context(self, mock_context):
         mock_context.llm_handler.takes_message_collection = True

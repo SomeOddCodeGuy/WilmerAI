@@ -1,4 +1,5 @@
-# /Middleware/utilities/file_utils.py
+# Middleware/utilities/file_utils.py
+"""Read and update workflow files and discussion data."""
 
 import json
 import os
@@ -68,7 +69,13 @@ def _path_exists(file_path: Path) -> bool:
     try:
         file_path.stat()
     except FileNotFoundError:
-        return False
+        # Replacing a dangling link with an empty file would hide the original data
+        # when the linked location becomes available again.
+        try:
+            file_path.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            return False
+        raise OSError("Cannot access the existing file. Check the selected path and any links.") from None
     return True
 
 
@@ -104,7 +111,7 @@ def _read_json_file(file_path: Path, encryption_key: Optional[bytes] = None):
     When an encryption_key is provided, the function first attempts to read
     the file as encrypted binary data and decrypt it. If decryption fails
     (e.g. the file is plaintext from before encryption was enabled), it falls
-    back to a normal plaintext JSON read. This provides seamless migration.
+    back to a plaintext JSON read without changing the file.
 
     Args:
         file_path (Path): The resolved path to the file.
@@ -134,8 +141,8 @@ def _read_json_file(file_path: Path, encryption_key: Optional[bytes] = None):
 
 def _atomic_write_bytes(file_path: Path, data: bytes) -> None:
     """
-    Writes bytes to a file atomically (temp file in the target directory,
-    fsync, then rename) so a crash mid-write cannot corrupt the target file.
+    Write and sync a temporary file in the target directory before replacing
+    the destination. This keeps partial writes out of the original file.
 
     Args:
         file_path (Path): The target file path. Its parent must already exist.
@@ -464,7 +471,7 @@ def read_vision_responses(filepath: str, encryption_key: Optional[bytes] = None)
     Reads vision response cache data from a JSON file.
 
     If the file exists, its contents are loaded and returned as a dictionary
-    mapping message hashes to their cached vision LLM responses. If the file
+    mapping fingerprints to captions or source references. If the file
     does not exist, an empty dictionary is returned.
 
     Args:
@@ -490,7 +497,7 @@ def write_vision_responses(filepath: str, data: Dict, encryption_key: Optional[b
 
     Args:
         filepath (str): The path to the vision responses cache file.
-        data (Dict): The cache data to write (e.g. {"message_hash": "response_text"}).
+        data (Dict): Caption and source reference strings keyed by fingerprint.
         encryption_key (Optional[bytes]): Fernet key for transparent encryption.
     """
     file_path = _resolve_case_insensitive_path(filepath) or _to_path(filepath)

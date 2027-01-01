@@ -1,8 +1,6 @@
-## **Connecting SillyTavern to WilmerAI (Out of Date. Will Update Soon)**
+## **Connecting SillyTavern to WilmerAI (Outdated. These instructions may no longer match current versions.)**
 
-> NOTE: This is very outdated. I've consolidated all the info I had before, but I haven't really messed with
-> a newer version of ST than what came out in summer of 2024 except very briefly, so I need to actually download
-> the thing and see what the new UI looks like. This is old.
+> NOTE: These instructions reflect SillyTavern from summer 2024. I haven't verified them against current releases.
 
 This guide provides comprehensive instructions for connecting SillyTavern to a running WilmerAI instance.
 
@@ -53,34 +51,21 @@ If you choose to use the Chat Completion method, be aware that it may not be as 
 
 ### **Step 2: Configure Instruction and Context Templates**
 
-This step is critical for the **Text Completion** method to work correctly.
+For **Text Completion**, open the formatting panel (the **"A" icon**) and enable Instruct mode. Configure
+the sequences so that WilmerAI can identify each message by its prefix.
 
-1. In SillyTavern, click the **"A" icon** to access the formatting and presets panel.
+| Instruct field | Value |
+| --- | --- |
+| System sequence prefix | `[Beg_Sys]` |
+| Input sequence | `[Beg_User]` |
+| Output sequence and first output sequence | `[Beg_Assistant]` |
+| System sequence suffix and last output sequence | Leave empty |
 
-2. You will see two sections: **Instruct** and **Context**. Each has an import button.
+If you use a custom Context template, check that it preserves the prefixes. A formatted exchange should look like this.
 
-3. Locate the template files in the `Doc_Resources/SillyTavern/` directory of your WilmerAI project.
-
-4. Import the `InstructTemplate` file into the **Instruct** section.
-
-5. **Important**: The WilmerAI Instruct Template is mandatory and must not be modified. WilmerAI relies on this specific
-   format to parse commands. The format uses unique tags to structure the conversation:
-
-   ```
-   [Beg_Sys]You are an intelligent AI Assistant.[Beg_User]SomeOddCodeGuy: Hey there![Beg_Assistant]Wilmer: Hello!
-   ```
-
-  ```
-      "input_sequence": "[Beg_User]",
-      "output_sequence": "[Beg_Assistant]",
-      "first_output_sequence": "[Beg_Assistant]",
-      "last_output_sequence": "",
-      "system_sequence_prefix": "[Beg_Sys]",
-      "system_sequence_suffix": "",
-  ```
-
-6. You may optionally import the provided context template into the **Context** section, or modify it as needed. Ensure
-   the **Enabled** checkbox for the Context Template is checked.
+```text
+[Beg_Sys]Summarize project notes.[Beg_User]What did we decide?[Beg_Assistant]We chose the smaller prototype.
+```
 
 -----
 
@@ -93,8 +78,8 @@ These settings should be configured regardless of your chosen connection method.
    the final context sent to the LLM, but it needs the full chat history from SillyTavern to do so effectively.
 2. **Streaming**: On the same screen, ensure the **Stream** checkbox is enabled if you want to see the response
    generated in real-time.
-3. **Instruct Mode Settings**: Go back to the **"A" icon** panel. Under "Instruct Mode," enable **Include Names** and *
-   *Force Groups and Personas**.
+3. **Instruct Mode Settings**: Go back to the **"A" icon** panel. Under "Instruct Mode," enable **Include Names** and
+   **Force Groups and Personas**.
 
 -----
 
@@ -109,7 +94,7 @@ tag in the prompt.
   `[DiscussionId]CharacterName_Conversation1[/DiscussionId]`.
 * If you place the tag in a character's persona card, every conversation with that character will share the same memory.
 * You can use SillyTavern's variables to create unique IDs easily. For instance:
-  `[DiscussionId]{{char}}_2025-09-15[/DiscussionId]`.
+  `[DiscussionId]{{char}}_2026-01-01[/DiscussionId]`.
 
 WilmerAI will detect this tag, use it to manage memory for the current session, and remove it from the text before it is
 sent to the LLM.

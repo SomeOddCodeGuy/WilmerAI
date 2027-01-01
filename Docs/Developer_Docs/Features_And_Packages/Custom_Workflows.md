@@ -15,8 +15,8 @@ Sub-workflow execution is not a special case but rather a recursive application 
 1.  **Initiation (Parent):** The parent's `$WorkflowProcessor$` iterates to a `CustomWorkflow` node. If this node is the designated "responder" for the entire request (e.g., it's the last node), the processor flags it for streaming. It assembles an `$ExecutionContext$` for this node and dispatches it to the registered `$SubWorkflowHandler$`.
 2.  **Preparation (Handler):** The `$SubWorkflowHandler$` uses the parent's `$ExecutionContext$` to:
       * Check if the node was flagged as a responder (by checking `context.stream`).
-      * Resolve any variables listed in `scoped_variables` to get their concrete values.
-      * Determine which child workflow to run (either statically from `workflowName` or dynamically via the logic in `ConditionalCustomWorkflow`).
+      * Select a nonblank `workflowName` for `CustomWorkflow` or resolve a route for `ConditionalCustomWorkflow`. A missing required name raises `ValueError` before the child workflow is loaded.
+      * Resolve any variables listed in `scoped_variables` for the selected workflow.
 3.  **Recursive Call:** The handler calls the static method `$WorkflowManager$.run_custom_workflow`, passing the child workflow's name, the resolved `scoped_variables` as `scoped_inputs`, and importantly, the correct **streaming and responder flags** inherited from the parent context.
 4.  **Child Execution:** This call creates a **new instance** of `$WorkflowManager$` and `$WorkflowProcessor$` for the child workflow. This child execution environment is completely isolated from the parent, with one key exception: the `scoped_inputs` are processed into its initial `agent_inputs` state.
 5.  **Return Value:** The child workflow runs to completion. Its final output (either a string or a generator for streaming) is returned from the `$WorkflowManager$.run\_custom\_workflow` call.
@@ -69,7 +69,7 @@ The `handle_conditional_custom_workflow` method contains the branching logic.
 
 1.  **Key Resolution:** The `conditionalKey` (e.g., `"{agent1Output}"`) is resolved to its string value.
 2.  **Key Normalization:** The resolved value is normalized for matching: `raw_key_value.strip().lower()`. This ensures that `"Python"`, `" python "`, and `"python"` are all treated as `"python"`.
-3.  **Workflow Selection:** The keys in the `conditionalWorkflows` dictionary are also iterated and converted to lowercase to perform a case-insensitive lookup.
+3.  **Workflow Selection:** Match `conditionalWorkflows` keys case-insensitively. If the route has no nonblank workflow name, return `UseDefaultContentInsteadOfWorkflow` when set to a non-null value, including `""`. Otherwise use the `Default` workflow. If neither fallback is available, the handler raises `ValueError` before dispatch.
 4.  **Route Override Selection:** The `routeOverrides` lookup uses the same case-insensitive matching as workflow selection: the map's keys are lowercased and looked up with the normalized `key_value`, so `"Python"`, `"python"`, and `"PYTHON"` route override keys all match.
 
 -----

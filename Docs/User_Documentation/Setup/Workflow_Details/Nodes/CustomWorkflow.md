@@ -1,8 +1,7 @@
 ## Custom Nested Workflows: The `CustomWorkflow` Node
 
 The **`CustomWorkflow` Node** allows you to execute an entire, separate workflow from within the current workflow. This
-is useful for encapsulating reusable logic, breaking down complex processes into smaller, manageable parts,
-and orchestrating multi-step agentic tasks. The final result of the child workflow is captured and stored in the
+lets several workflows reuse the same sequence of steps. The final result of the child workflow is captured in the
 parent's state, accessible to subsequent nodes.
 
 ### How It Works
@@ -37,14 +36,14 @@ of the child workflow is then returned to the parent and saved as the output of 
    corresponds to the order in the array (e.g., the first item becomes `{agent1Input}`).
 
     * **Parent Node Config:**
-      ```json
+      ```jsonc
       "scoped_variables": [
         "{agent1Output}",          // Becomes {agent1Input} in child
         "{chat_user_prompt_last_one}"  // Becomes {agent2Input} in child
       ]
       ```
     * **Usage anywhere in the Child Workflow's JSON:**
-      ```json
+      ```jsonc
       "prompt": "Analyze this text: '{agent1Input}'. The user's original question was '{agent2Input}'."
       ```
 
@@ -62,14 +61,14 @@ in the parent's `{agent4Output}` variable.
 ### Full Syntax Example
 
 This example from a larger research workflow demonstrates calling a reusable child workflow to search Wikipedia and
-summarize the findings.
+summarize the findings. Configure Offline Wikipedia and `Rag-Fast-Endpoint` before using it.
 
 ```json
 {
   "title": "Custom Wiki Search 1: Initial Search",
   "type": "CustomWorkflow",
   "workflowName": "Util_Workflow_Wiki_Search_And_Summarize",
-  "workflowUserFolderOverride": "_common",
+  "workflowUserFolderOverride": "_offline_wikipedia_researcher",
   "is_responder": false,
   "scoped_variables": [
     "{agent1Output}",
@@ -79,7 +78,7 @@ summarize the findings.
 ```
 
 * **`workflowName`**: Executes the specified summarization workflow.
-* **`workflowUserFolderOverride`**: Loads it from the shared `_common` folder.
+* **`workflowUserFolderOverride`**: Loads it from the `_offline_wikipedia_researcher` workflow folder.
 * **`is_responder`: `false`**: The result (the summary from Wikipedia) will be captured in the `{agent4Output}`
   variable, not sent to the user directly.
 * **`scoped_variables`**: Passes the output from the parent's first node (`{agent1Output}`) and third node (

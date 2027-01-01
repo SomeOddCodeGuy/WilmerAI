@@ -1,4 +1,4 @@
-# /Middleware/llmapis/sampler_translation.py
+# Middleware/llmapis/sampler_translation.py
 """
 Canonical-to-native sampler translation for endpoint-embedded presets.
 
@@ -21,16 +21,15 @@ logger = get_sensitive_logger(__name__)
 # Reserved value that forces a literal JSON ``null`` onto the wire. A bare
 # ``null`` in config means "omit this field" (use the backend default); this
 # sentinel is the rare "actually send null" escape (e.g. mlx_lm draft_model
-# unload). Namespaced to Wilmer so it can never collide with a real sampler
-# value or a model-template key.
+# unload). The prefix helps distinguish this sentinel from ordinary values.
 SAMPLER_LITERAL_NULL = "__wilmer_null__"
 
 # Block keys that are not flat samplers and are handled specially by translate().
 THINKING_MODE_KEY = "thinkingMode"
 CHAT_TEMPLATE_KWARGS_KEY = "chat_template_kwargs"
 
-# The canonical sampler vocabulary, based on llama.cpp server's sampling fields
-# (reference doc section 1). A key present here but absent from an ApiType's
+# The canonical sampler vocabulary follows llama.cpp server's sampling fields.
+# A key present here but absent from an ApiType's
 # samplerFieldMap is a knob that ApiType does not support (drop-and-warn). A key
 # absent here entirely is treated as a likely typo. Max-tokens / stream /
 # context-truncation are deliberately NOT canonical samplers: they are injected

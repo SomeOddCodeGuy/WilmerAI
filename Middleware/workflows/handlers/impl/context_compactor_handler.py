@@ -1,8 +1,15 @@
+# Middleware/workflows/handlers/impl/context_compactor_handler.py
+"""Compact older conversation sections while retaining their boundaries."""
+
 import threading
 from typing import Any, Dict, List, Optional, Tuple
+from weakref import WeakValueDictionary
 
+from Middleware.exceptions.invalid_llm_response_error import InvalidLlmResponseError
+from Middleware.models.conversation_message import bookmark_content
 from Middleware.services.llm_service import LlmHandlerService
 from Middleware.utilities.config_utils import (
+    discussion_path_is_missing,
     get_context_compactor_settings_path,
     get_discussion_context_compactor_old_file_path,
     get_discussion_context_compactor_oldest_file_path,
@@ -11,6 +18,9 @@ from Middleware.utilities.config_utils import (
 )
 from Middleware.utilities.file_utils import read_chunks_with_hashes, update_chunks_with_hashes
 from Middleware.utilities.hashing_utils import hash_content
+from Middleware.utilities.memory_lock_utils import get_memory_lock
+from Middleware.utilities.memory_source_utils import has_usable_memory, retains_memory_source
+from Middleware.utilities.recovery_utils import report_degradation
 from Middleware.utilities.text_utils import rough_estimate_token_length
 from Middleware.workflows.handlers.base.base_workflow_node_handler import BaseHandler
 from Middleware.workflows.models.execution_context import ExecutionContext
@@ -19,24 +29,25 @@ from Middleware.utilities.sensitive_logging_utils import get_sensitive_logger
 
 logger = get_sensitive_logger(__name__)
 
-# Per-discussion locks to prevent concurrent compaction of the same discussion.
-# Capped at _MAX_COMPACTOR_LOCKS to prevent unbounded growth on long-running servers.
-_compactor_locks: Dict[str, threading.Lock] = {}
+_live_compactor_locks = WeakValueDictionary()
+_compactor_locks = {}
 _compactor_locks_guard = threading.Lock()
 _MAX_COMPACTOR_LOCKS = 500
 
 
-def _get_compactor_lock(discussion_id: str) -> threading.Lock:
-    """Returns a per-discussion lock for compaction, creating one if needed."""
+def _get_compactor_lock(discussion_id: str, api_key_hash: Optional[str] = None) -> threading.Lock:
+    """Look up the lock for both context summaries.
+
+    Args:
+        discussion_id (str): Discussion owning the summaries.
+        api_key_hash (str | None): Optional per-user storage namespace.
+
+    Returns:
+        threading.Lock: Shared compaction lock for the caller to acquire.
+    """
     with _compactor_locks_guard:
-        if discussion_id not in _compactor_locks:
-            if len(_compactor_locks) >= _MAX_COMPACTOR_LOCKS:
-                oldest_key = next(iter(_compactor_locks))
-                oldest_lock = _compactor_locks[oldest_key]
-                if not oldest_lock.locked():
-                    del _compactor_locks[oldest_key]
-            _compactor_locks[discussion_id] = threading.Lock()
-        return _compactor_locks[discussion_id]
+        return get_memory_lock(discussion_id, api_key_hash, _live_compactor_locks,
+                               _compactor_locks, _MAX_COMPACTOR_LOCKS)
 
 
 _BOUNDARY_SENTINEL = "__boundary__"
@@ -57,6 +68,13 @@ class ContextCompactorHandler(BaseHandler):
     """
 
     def __init__(self, workflow_manager: Any, workflow_variable_service: Any, **kwargs):
+        """Set up the compactor and its model loader.
+
+        Args:
+            workflow_manager (Any): Parent workflow manager.
+            workflow_variable_service (Any): Node variable resolver.
+            **kwargs: Additional base handler options.
+        """
         super().__init__(workflow_manager, workflow_variable_service, **kwargs)
         self.llm_handler_service = LlmHandlerService()
 
@@ -68,8 +86,8 @@ class ContextCompactorHandler(BaseHandler):
         compaction is needed, and if so, runs up to three LLM calls to
         generate or update the Old and Oldest summaries.
 
-        Always returns the current summaries from files (if they exist),
-        regardless of whether a new compaction was triggered.
+        Return any readable summaries and defer compaction when a cache
+        is inaccessible.
 
         Args:
             context (ExecutionContext): The runtime context for this node.
@@ -107,35 +125,30 @@ class ContextCompactorHandler(BaseHandler):
         else:
             working_messages = messages
 
-        if len(working_messages) < 2:
-            logger.debug("ContextCompactor: Not enough messages after lookback skip. Returning cached or empty.")
-            return self._return_cached_output(discussion_id, context=context)
-
-        boundaries = self._calculate_boundaries(working_messages, recent_context_tokens, old_context_tokens)
-
-        old_state = self._load_state(discussion_id, "old", context=context)
-        oldest_state = self._load_state(discussion_id, "oldest", context=context)
-
-        should_compact, has_boundary_shifted = self._should_compact(
-            working_messages, boundaries, old_state
-        )
-
-        if not should_compact:
-            logger.debug("ContextCompactor: No compaction needed. Returning cached summaries.")
-            return self._return_cached_output(discussion_id, context=context)
-
-        lock = _get_compactor_lock(discussion_id)
+        lock = _get_compactor_lock(discussion_id, context.api_key_hash)
         if not lock.acquire(blocking=False):
             logger.info("Compaction already in progress for %s. Returning cached.", discussion_id)
-            return self._return_cached_output(discussion_id, context=context)
+            return self._return_cached_output(discussion_id, context=context, existing_only=True)
 
         try:
-            self._run_compaction(context, settings, working_messages, boundaries,
-                                 old_state, oldest_state, has_boundary_shifted, discussion_id)
+            old_state = self._load_state(discussion_id, "old", context=context)
+            oldest_state = self._load_state(discussion_id, "oldest", context=context)
+            if len(working_messages) < 2 or old_state is None or oldest_state is None:
+                return self._format_cached_output(old_state, oldest_state)
+
+            boundaries = self._calculate_boundaries(working_messages, recent_context_tokens, old_context_tokens)
+            should_compact, has_boundary_shifted = self._should_compact(working_messages, boundaries, old_state)
+            if not should_compact:
+                return self._format_cached_output(old_state, oldest_state)
+
+            try:
+                self._run_compaction(context, settings, working_messages, boundaries,
+                                     old_state, oldest_state, has_boundary_shifted, discussion_id)
+            except (OSError, InvalidLlmResponseError):
+                report_degradation("Context compaction", "Update deferred. Check the compaction endpoint.")
+            return self._return_cached_output(discussion_id, context=context)
         finally:
             lock.release()
-
-        return self._return_cached_output(discussion_id, context=context)
 
     def _load_settings(self) -> Optional[Dict[str, Any]]:
         """
@@ -148,8 +161,8 @@ class ContextCompactorHandler(BaseHandler):
         try:
             settings_path = get_context_compactor_settings_path()
             return load_config(settings_path)
-        except Exception as e:
-            logger.error("ContextCompactor: Failed to load settings: %s", e)
+        except Exception:
+            report_degradation("Context compaction", "Cannot load settings. Check the configured settings file.")
             return None
 
     def _calculate_boundaries(self, messages: List[Dict[str, str]],
@@ -176,10 +189,12 @@ class ContextCompactorHandler(BaseHandler):
         """
         total_messages = len(messages)
 
+        # Use the same text for sizing and matching saved boundaries. A shorter
+        # display note alone must not move a turn into a different section.
         token_count = 0
         recent_start_idx = total_messages
         for i in range(total_messages - 1, -1, -1):
-            msg_tokens = rough_estimate_token_length(messages[i].get("content", ""))
+            msg_tokens = rough_estimate_token_length(bookmark_content(messages[i]))
             if token_count + msg_tokens > recent_context_tokens:
                 recent_start_idx = i + 1
                 break
@@ -190,7 +205,7 @@ class ContextCompactorHandler(BaseHandler):
         token_count = 0
         old_start_idx = recent_start_idx
         for i in range(recent_start_idx - 1, -1, -1):
-            msg_tokens = rough_estimate_token_length(messages[i].get("content", ""))
+            msg_tokens = rough_estimate_token_length(bookmark_content(messages[i]))
             if token_count + msg_tokens > old_context_tokens:
                 old_start_idx = i + 1
                 break
@@ -231,7 +246,7 @@ class ContextCompactorHandler(BaseHandler):
         # Parse index:hash format; fall back to raw value for legacy entries
         stored_hash = raw_stored.split(':', 1)[1] if raw_stored and ':' in raw_stored else raw_stored
         current_boundary_hash = self._hash_message_content(
-            messages[old_start_idx].get("content", "")
+            bookmark_content(messages[old_start_idx])
         ) if old_start_idx < len(messages) else None
 
         has_boundary_shifted = (stored_hash != current_boundary_hash)
@@ -241,7 +256,7 @@ class ContextCompactorHandler(BaseHandler):
 
         stored_recent_hash = old_state[0][1]
         current_recent_hash = self._hash_message_content(
-            messages[recent_start_idx - 1].get("content", "")
+            bookmark_content(messages[recent_start_idx - 1])
         ) if recent_start_idx > 0 and recent_start_idx <= len(messages) else None
 
         if stored_recent_hash != current_recent_hash:
@@ -257,11 +272,9 @@ class ContextCompactorHandler(BaseHandler):
         """
         Runs the compaction cycle: up to 3 LLM calls.
 
-        Call 1: Generate Old section (topic-focused summary of the Old window).
-        Call 2: Generate neutral summary of messages that shifted from Old to Oldest
-                (only if boundary shifted).
-        Call 3: Update the Oldest rolling summary with the neutral summary
-                (only if boundary shifted).
+        Generate the Old summary and any required Oldest update before
+        saving either. An empty generation leaves the previous boundaries
+        eligible for another attempt.
 
         Args:
             context: The execution context.
@@ -280,16 +293,18 @@ class ContextCompactorHandler(BaseHandler):
         recent_messages = messages[recent_start_idx:]
 
         old_summary = self._generate_old_section(old_messages, recent_messages, settings, context)
+        if not old_summary:
+            return
 
         old_boundary_hash = self._hash_message_content(
-            messages[old_start_idx].get("content", "")
+            bookmark_content(messages[old_start_idx])
         ) if old_start_idx < len(messages) else ""
         recent_boundary_hash = self._hash_message_content(
-            messages[recent_start_idx - 1].get("content", "")
+            bookmark_content(messages[recent_start_idx - 1])
         ) if recent_start_idx > 0 else ""
 
         old_chunks = [(old_summary, recent_boundary_hash), (_BOUNDARY_SENTINEL, f"{old_start_idx}:{old_boundary_hash}")]
-        self._save_state(discussion_id, "old", old_chunks, context=context)
+        oldest_chunks = None
 
         if old_start_idx > 0:
             # Fold everything before the current Old window into the rolling Oldest
@@ -305,8 +320,12 @@ class ContextCompactorHandler(BaseHandler):
             # includes the message index for precise lookup, falling back to
             # a linear scan if the index no longer matches (conversation mutation).
             prev_old_start_idx = 0
-            if old_state:
-                stored_value = old_state[-1][1]
+            stored_value = old_state[-1][1] if old_state else ""
+            # An indexed Oldest bookmark can be ahead after a failed Old save.
+            # Earlier Oldest files only identified the first message.
+            if oldest_state and ':' in oldest_state[0][1]:
+                stored_value = oldest_state[0][1]
+            if stored_value:
                 if ':' in stored_value:
                     idx_str, stored_boundary_hash = stored_value.split(':', 1)
                     try:
@@ -315,7 +334,7 @@ class ContextCompactorHandler(BaseHandler):
                         prev_old_start_idx = self._find_message_index_by_hash(messages, stored_value)
                     else:
                         if 0 <= idx < len(messages) and self._hash_message_content(
-                                messages[idx].get("content", "")) == stored_boundary_hash:
+                                bookmark_content(messages[idx])) == stored_boundary_hash:
                             prev_old_start_idx = idx
                         else:
                             prev_old_start_idx = self._find_message_index_by_hash(messages, stored_boundary_hash)
@@ -327,18 +346,27 @@ class ContextCompactorHandler(BaseHandler):
 
             if shifted_messages:
                 neutral_summary = self._generate_neutral_summary(shifted_messages, settings, context)
+                if not neutral_summary:
+                    return
 
                 existing_oldest = ""
                 if oldest_state:
                     existing_oldest = oldest_state[0][0]
 
                 updated_oldest = self._update_oldest_section(existing_oldest, neutral_summary, settings, context)
+                if not updated_oldest or retains_memory_source(updated_oldest, shifted_messages):
+                    report_degradation("Context compaction", "Unusable Oldest update. Keeping cached summaries.")
+                    return
 
-                oldest_hash = self._hash_message_content(
-                    messages[0].get("content", "")
-                )
-                oldest_chunks = [(updated_oldest, oldest_hash)]
+                oldest_chunks = [(updated_oldest, old_chunks[-1][1])]
+
+        # Old controls the next compaction. Save it only after the rolling summary.
+        try:
+            if oldest_chunks:
                 self._save_state(discussion_id, "oldest", oldest_chunks, context=context)
+            self._save_state(discussion_id, "old", old_chunks, context=context)
+        except OSError:
+            report_degradation("Context compaction", "Cannot save the update. Check storage access.")
 
     def _generate_old_section(self, old_messages: List[Dict[str, str]],
                               recent_messages: List[Dict[str, str]],
@@ -357,7 +385,7 @@ class ContextCompactorHandler(BaseHandler):
             context: The execution context.
 
         Returns:
-            str: The topic-focused summary.
+            str: The topic-focused summary, or an empty string to defer the update.
         """
         system_prompt = settings.get("oldSectionSystemPrompt", "You are a summarization AI.")
         prompt_template = settings.get("oldSectionPrompt", "[MESSAGES_TO_SUMMARIZE]")
@@ -369,9 +397,10 @@ class ContextCompactorHandler(BaseHandler):
         prompt = prompt.replace("[RECENT_MESSAGES]", recent_text)
 
         result = self._call_llm(system_prompt, prompt, settings, context)
-        if not result or not result.strip():
-            logger.warning("LLM returned empty response for old section; preserving original text.")
-            return messages_text
+        if (not has_usable_memory(result, old_messages + recent_messages, messages_text)
+                or retains_memory_source(result, recent_messages)):
+            report_degradation("Context compaction", "Unusable Old update. Keeping cached summaries.")
+            return ""
         return result
 
     def _generate_neutral_summary(self, shifted_messages: List[Dict[str, str]],
@@ -387,7 +416,7 @@ class ContextCompactorHandler(BaseHandler):
             context: The execution context.
 
         Returns:
-            str: The neutral summary.
+            str: The neutral summary, or an empty string to defer the update.
         """
         system_prompt = settings.get("neutralSummarySystemPrompt", "You are a summarization AI.")
         prompt_template = settings.get("neutralSummaryPrompt", "[MESSAGES_TO_SUMMARIZE]")
@@ -396,9 +425,9 @@ class ContextCompactorHandler(BaseHandler):
         prompt = prompt_template.replace("[MESSAGES_TO_SUMMARIZE]", messages_text)
 
         result = self._call_llm(system_prompt, prompt, settings, context)
-        if not result or not result.strip():
-            logger.warning("LLM returned empty response for neutral summary; preserving original text.")
-            return messages_text
+        if not has_usable_memory(result, shifted_messages, messages_text):
+            report_degradation("Context compaction", "Unusable neutral summary. Keeping cached summaries.")
+            return ""
         return result
 
     def _update_oldest_section(self, existing_summary: str, new_content: str,
@@ -415,7 +444,7 @@ class ContextCompactorHandler(BaseHandler):
             context: The execution context.
 
         Returns:
-            str: The updated rolling summary.
+            str: The updated rolling summary, or an empty string to defer the update.
         """
         system_prompt = settings.get("oldestUpdateSystemPrompt", "You are a summarization AI.")
         prompt_template = settings.get("oldestUpdatePrompt", "[EXISTING_SUMMARY]\n\n[NEW_CONTENT]")
@@ -424,9 +453,8 @@ class ContextCompactorHandler(BaseHandler):
         prompt = prompt.replace("[NEW_CONTENT]", new_content)
 
         result = self._call_llm(system_prompt, prompt, settings, context)
-        if not result or not result.strip():
-            logger.warning("LLM returned empty response for oldest section update; preserving existing summary.")
-            return existing_summary
+        if not has_usable_memory(result, context.messages):
+            return ""
         return result
 
     def _call_llm(self, system_prompt: str, prompt: str,
@@ -489,7 +517,7 @@ class ContextCompactorHandler(BaseHandler):
             int: The matching index, or 0 when no message matches.
         """
         for i, msg in enumerate(messages):
-            if self._hash_message_content(msg.get("content", "")) == target_hash:
+            if self._hash_message_content(bookmark_content(msg)) == target_hash:
                 return i
         return 0
 
@@ -510,7 +538,8 @@ class ContextCompactorHandler(BaseHandler):
             return get_discussion_context_compactor_old_file_path(discussion_id, api_key_hash=api_key_hash)
         return get_discussion_context_compactor_oldest_file_path(discussion_id, api_key_hash=api_key_hash)
 
-    def _load_state(self, discussion_id: str, section: str, context: 'ExecutionContext' = None) -> List[Tuple[str, str]]:
+    def _load_state(self, discussion_id: str, section: str, context: 'ExecutionContext' = None,
+                    *, existing_only: bool = False) -> Optional[List[Tuple[str, str]]]:
         """
         Loads the persisted state for a section (old or oldest) from its file.
 
@@ -518,12 +547,21 @@ class ContextCompactorHandler(BaseHandler):
             discussion_id: The discussion ID.
             section: Either "old" or "oldest".
             context: Optional ExecutionContext providing pre-computed encryption_key and api_key_hash.
+            existing_only (bool): Skip missing files when another request holds the lock.
 
         Returns:
-            List of (text_block, hash) tuples, or empty list if no file exists.
+            List of (text_block, hash) tuples, an empty list for a new file,
+            or None if the section cannot be read.
         """
-        filepath = self._state_filepath(discussion_id, section, context.api_key_hash if context else None)
-        return read_chunks_with_hashes(filepath, encryption_key=context.encryption_key if context else None)
+        try:
+            filepath = self._state_filepath(discussion_id, section, context.api_key_hash if context else None)
+            # The chunk reader initializes absent files, which could race a first save.
+            if existing_only and discussion_path_is_missing(filepath):
+                return []
+            return read_chunks_with_hashes(filepath, encryption_key=context.encryption_key if context else None)
+        except OSError:
+            report_degradation("Context compaction", "Cannot read a saved summary. Check storage access.")
+            return None
 
     def _save_state(self, discussion_id: str, section: str,
                     chunks: List[Tuple[str, str]], context: 'ExecutionContext' = None) -> None:
@@ -540,23 +578,32 @@ class ContextCompactorHandler(BaseHandler):
         update_chunks_with_hashes(chunks, filepath, mode="overwrite",
                                   encryption_key=context.encryption_key if context else None)
 
-    def _return_cached_output(self, discussion_id: str, context: 'ExecutionContext' = None) -> str:
-        """
-        Returns the formatted output from existing cached files.
-
-        Reads both the Old and Oldest section files and formats the output
-        with XML-style tags.
+    def _return_cached_output(self, discussion_id: str, context: 'ExecutionContext' = None,
+                              *, existing_only: bool = False) -> str:
+        """Format any available cached summaries.
 
         Args:
-            discussion_id: The discussion ID.
-            context: Optional ExecutionContext providing pre-computed encryption_key and api_key_hash.
+            discussion_id (str): Discussion owning the summaries.
+            context (ExecutionContext | None): Optional credentials for the selected files.
+            existing_only (bool): Skip missing files when another request holds the lock.
 
         Returns:
-            str: The formatted output, or empty string if no summaries exist.
+            str: Tagged summaries, or empty text when neither is available.
         """
-        old_state = self._load_state(discussion_id, "old", context=context)
-        oldest_state = self._load_state(discussion_id, "oldest", context=context)
+        old_state = self._load_state(discussion_id, "old", context=context, existing_only=existing_only)
+        oldest_state = self._load_state(discussion_id, "oldest", context=context, existing_only=existing_only)
+        return self._format_cached_output(old_state, oldest_state)
 
+    def _format_cached_output(self, old_state, oldest_state) -> str:
+        """Format the available summaries without exposing boundary markers.
+
+        Args:
+            old_state (list | None): Recent summary and its stored boundary, if readable.
+            oldest_state (list | None): Rolling summary, if readable.
+
+        Returns:
+            str: Tagged summaries, or empty text when neither is available.
+        """
         old_summary = ""
         if old_state:
             for text_block, _ in old_state:

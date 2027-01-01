@@ -4,9 +4,8 @@ The node guides under `Nodes/` describe each node type in isolation. This folder
 shapes built from several nodes that solve a recurring problem. Copy them as starting points; none is specific to a
 particular use case.
 
-Each pattern is written generically. Where a pattern maintains state on disk it uses an abstract "document" rather than
-any one application, so the same shape applies whether you are tracking a user profile, a game's world state, a running
-task list, or anything else.
+Where a pattern maintains state on disk, its document can hold project milestones, open questions or a running
+task list.
 
 ## Patterns
 
@@ -17,7 +16,7 @@ task list, or anything else.
 - **[The Decision Tree to Return a File](Decision_Tree_To_Return_File.md)**: the decision tree specialized for keeping
   a file current across a long conversation, where every leaf returns the file. Built from a `GetCustomFile` reader, a
   fast decider, and a `ConditionalCustomWorkflow` whose branches edit and re-save the file while the fallback passes it
-  through untouched, so quiet turns cost nothing and the file cannot drift.
+  through without another model call or file write.
 - **[Periodic Gating (Turn Counter)](Periodic_Gating.md)**: run an expensive or noisy step only once every N turns, on
   a batch of what happened since, deciding when to run with entirely deterministic nodes (no LLM call for the gating).
   Built from a counter file, `ArithmeticProcessor`, `Conditional`, and a `ConditionalCustomWorkflow`. Includes the

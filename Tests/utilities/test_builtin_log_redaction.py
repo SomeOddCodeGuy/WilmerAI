@@ -2,6 +2,7 @@
 from contextlib import asynccontextmanager
 import json
 import logging
+import traceback
 from types import SimpleNamespace
 
 import pytest
@@ -43,7 +44,7 @@ def test_provider_parser_diagnostics_respect_privacy(handler_class, stream, priv
         else:
             assert handler._parse_non_stream_response({"error": MARKER}) == ""
     assert bool(caplog.records), "The error path must actually emit a diagnostic"
-    assert (MARKER in caplog.text) is (not private)
+    assert MARKER not in caplog.text
 
 
 @pytest.mark.parametrize("private", [True, False], ids=["private", "ordinary"])
@@ -57,12 +58,12 @@ def test_image_fallback_exception_respects_privacy(private, caplog):
     with caplog.at_level(logging.ERROR):
         result = inject_images_into_messages(
             [{"role": "user", "content": "ordinary input", "images": [MARKER]}],
-            fail_image, True, "example", "fallback")
-    assert "error processing" in result[0]["content"]
+            fail_image, True, "example")
+    assert result == [{"role": "user", "content": "ordinary input"}]
     assert "images" not in result[0]
     assert caplog.records
-    assert (MARKER in caplog.text) is (not private)
-    assert ("Traceback" in caplog.text) is (not private)
+    assert MARKER not in caplog.text
+    assert "Traceback" not in caplog.text
 
 
 @pytest.mark.parametrize("private", [True, False], ids=["private", "ordinary"])
@@ -85,7 +86,7 @@ def test_ollama_actual_nonstream_transport_to_parser(private, monkeypatch, caplo
         with caplog.at_level(logging.WARNING):
             assert handler.handle_non_streaming(conversation=[{"role": "user", "content": "ordinary input"}]) == ""
         assert len(sends) == 1
-        assert (MARKER in caplog.text) is (not private)
+        assert MARKER not in caplog.text
     finally:
         handler.session.close()
 
@@ -123,7 +124,13 @@ def test_native_mcp_error_result_respects_privacy(private, monkeypatch, caplog):
         result = handler.handle(context)
     assert MARKER in result
     assert calls == ["example"]
-    assert (MARKER in caplog.text) is (not private)
+    context.config["onError"] = "raise"
+    with pytest.raises(mcp_client_tool.MCPToolCallError) as error:
+        handler.handle(context)
+    assert calls == ["example", "example"]
+    assert MARKER not in "".join(traceback.format_exception(error.value))
+    assert caplog.records
+    assert MARKER not in caplog.text
 
 
 @pytest.mark.parametrize("private", [True, False], ids=["private", "ordinary"])

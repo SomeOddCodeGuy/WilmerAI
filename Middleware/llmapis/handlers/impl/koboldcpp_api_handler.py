@@ -1,4 +1,6 @@
-# middleware/llmapis/handlers/impl/koboldcpp_api_handler.py
+# Middleware/llmapis/handlers/impl/koboldcpp_api_handler.py
+"""Translate KoboldCpp generation requests and read buffered or streamed responses."""
+
 import json
 from typing import Dict, List, Optional, Any
 
@@ -129,7 +131,7 @@ class KoboldCppApiHandler(BaseCompletionsHandler):
         except (json.JSONDecodeError, AttributeError):
             # AttributeError covers a data line whose JSON parses to a non-dict;
             # malformed chunks are skipped, not fatal to the stream.
-            logger.warning(f"Could not parse KoboldCpp stream data string: {data_str}")
+            logger.warning("Could not parse KoboldCpp stream data string.")
             return None
 
     def _parse_non_stream_response(self, response_json: Dict) -> str:
@@ -148,5 +150,5 @@ class KoboldCppApiHandler(BaseCompletionsHandler):
         try:
             return response_json['results'][0]['text'] or ""
         except (KeyError, IndexError, TypeError):
-            logger.error(f"Could not find text in KoboldCpp response: {response_json}")
+            logger.error("Could not find text in KoboldCpp response.")
             return ""

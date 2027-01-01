@@ -1,3 +1,6 @@
+# Middleware/workflows/tools/offline_wikipedia_api_tool.py
+"""Retrieve summaries and articles from the configured Offline Wikipedia API."""
+
 import logging
 
 import requests
@@ -86,7 +89,6 @@ class OfflineWikiApiClient:
                      "text": f"No summaries found for '{prompt}'. The information may not be available in the offline database."}]
         return response.json()
 
-    # DEPRECATED. REMOVING SOON
     def get_full_wiki_article_by_prompt(self, prompt, percentile=0.5, num_results=1):
         """
         Get full text of Wikipedia articles based on a prompt.

@@ -31,8 +31,8 @@ Using this feature allows you to create more organized and efficient automations
 * **Reusability**: Build common tasks (like searching a database, summarizing text, or categorizing input) as a
   standalone workflow. You can then call this "sub-workflow" from anywhere, saving you from duplicating logic.
 
-* **Simplicity**: Break down a massive, complex 20-step process into smaller, logical parts. For example, a "Research
-  Assistant" workflow could be composed of three sub-workflows: `1. Plan_Research_Strategy`, `2. Execute_Web_Searches`,
+* **Simplicity**: Break down a massive, complex 20-step process into smaller, logical parts. For example, a research
+  report could use three sub-workflows, `1. Plan_Research_Strategy`, `2. Execute_Web_Searches`,
   and `3. Synthesize_Findings`. This makes the parent workflow much easier to read and manage.
 
 * **Orchestration**: Create high-level "orchestrator" workflows that don't perform tasks themselves, but instead call a

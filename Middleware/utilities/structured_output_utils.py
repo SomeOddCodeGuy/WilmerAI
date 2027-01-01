@@ -1,4 +1,6 @@
-# middleware/utilities/structured_output_utils.py
+# Middleware/utilities/structured_output_utils.py
+"""Build response schemas and validate structured tool calls."""
+
 import json
 import uuid
 from typing import Any, Dict, List, Optional
@@ -188,50 +190,56 @@ def build_tools_description_text(tools: Optional[List[Dict[str, Any]]],
               '{"name": <tool name>, "arguments": {<tool arguments>}} and nothing else.')
 
 
+def is_allowed_tool_name(name: Any, tools: Optional[List[Dict[str, Any]]], tool_choice: Any) -> bool:
+    """Check a constrained proposal against the client's tool selection.
+
+    Args:
+        name (Any): Function name from generated JSON or a native call.
+        tools (Optional[List[Dict[str, Any]]]): Advertised functions.
+        tool_choice (Any): Client policy, including a possible function pin.
+
+    Returns:
+        bool: Whether the name matches the pin or, without a pin, an advertised function.
+    """
+    if not isinstance(name, str) or not name:
+        return False
+    forced_name = get_forced_tool_name(tool_choice)
+    if forced_name:
+        return name == forced_name
+    return any(isinstance(tool, dict) and isinstance(tool.get("function"), dict)
+               and tool["function"].get("name") == name for tool in tools or [])
+
+
 def parse_constrained_tool_response(text: Any,
                                     tools: Optional[List[Dict[str, Any]]],
                                     tool_choice: Any = None) -> Optional[Dict[str, Any]]:
     """
     Parses a constrained round's text output into a tool call, if valid.
 
-    The constraint mechanism guarantees this parse succeeds on enforcing
-    backends; on fail-open backends (llama.cpp bad-grammar 200s, servers that
-    silently ignore the constraint field) unconstrained prose arrives here and
-    fails the parse, which callers treat as a miss.
+    A response can be incomplete or the backend may ignore the constraint.
+    Callers treat a failed parse as a miss.
 
     Args:
-        text: The raw response text from the constrained round.
+        text (Any): Raw response. Non-strings do not parse.
         tools (Optional[List[Dict[str, Any]]]): The request's tool definitions.
-        tool_choice: The request's tool_choice value (a forced pin also
-            admits its name even if absent from the definitions).
+        tool_choice (Any): Optional function pin. A pin permits only that
+            name, even when absent from the definitions. Defaults to None.
 
     Returns:
         Optional[Dict[str, Any]]: {"name": str, "arguments": dict} when the
-        text is a valid call to a known tool; None otherwise.
+        text names a permitted function with object arguments, or None otherwise.
     """
     if not isinstance(text, str) or not text.strip():
         return None
     try:
         parsed = json.loads(text.strip())
-    except (ValueError, TypeError):
+    except (ValueError, TypeError, RecursionError):
         return None
     if not isinstance(parsed, dict):
         return None
     name = parsed.get("name")
     arguments = parsed.get("arguments")
-    if not isinstance(name, str) or not name:
-        return None
-    if not isinstance(arguments, dict):
-        return None
-    known_names = set()
-    for tool in tools or []:
-        function = tool.get("function") if isinstance(tool, dict) else None
-        if isinstance(function, dict) and isinstance(function.get("name"), str):
-            known_names.add(function["name"])
-    forced_name = get_forced_tool_name(tool_choice)
-    if forced_name:
-        known_names.add(forced_name)
-    if name not in known_names:
+    if not isinstance(arguments, dict) or not is_allowed_tool_name(name, tools, tool_choice):
         return None
     return {"name": name, "arguments": arguments}
 

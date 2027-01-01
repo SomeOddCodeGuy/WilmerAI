@@ -1,13 +1,13 @@
 ## A Technical Guide to Authoring WilmerAI Workflows
 
 This guide describes workflow structure, node configuration, and execution behavior in WilmerAI. The relevant
-implementation is in `workflow_manager.py`, `workflow_variable_manager.py`, and `workflow_processor.py`.
+implementation is in `workflow_manager.py`, `workflow_variable_manager.py`, and `workflows_processor.py`.
 
 ### Core Principle: The Workflow
 
 A WilmerAI workflow is a **JSON file** that defines a sequence of operations called **"nodes"**. These nodes execute
-sequentially from top to bottom. The string output of any node is automatically made available to all subsequent nodes,
-allowing for the creation of complex, multi-step agentic behaviors.
+sequentially from top to bottom. Later nodes can use earlier outputs as inputs or to select a branch defined in the
+workflow.
 
 ### Workflow Location
 
@@ -49,29 +49,32 @@ custom variables.
 The root of the JSON **must be an object**. This object should contain a required `nodes` key (a list of node objects)
 and any number of other top-level keys that will serve as custom variables.
 
-Partial workflow example: supply any omitted `endpointName` and `preset` fields for LLM nodes before running it.
+This example uses the `_example_users` endpoint collection. Configure `Responder-Endpoint` or substitute your
+own endpoint and preset. Use an existing discussion with indexed project notes.
 
 ```json
 {
-  "persona": "You are a helpful and creative AI assistant.",
+  "report_instructions": "Use the project notes to summarize the latest decisions.",
   "nodes": [
     {
       "title": "Gather Relevant Memories",
       "type": "VectorMemorySearch",
-      "endpointName": "Creative-Fast-Endpoint"
+      "input": "project;milestone;decision"
     },
     {
       "title": "Respond to User",
       "type": "Standard",
-      "systemPrompt": "{persona}\n\nRelevant memories:\n{agent1Output}",
-      "endpointName": "Creative-Fast-Endpoint",
+      "systemPrompt": "{report_instructions}\n\nRelevant memories:\n{agent1Output}",
+      "prompt": "{chat_user_prompt_last_one}",
+      "endpointName": "Responder-Endpoint",
+      "preset": "Responder-Endpoint",
       "returnToUser": true
     }
   ]
 }
 ```
 
-* **Custom Variables**: As seen with `"persona"`, any key-value pair defined at the root of the JSON object (except for
+* **Custom Variables**: As seen with `"report_instructions"`, any key-value pair defined at the root of the JSON object (except for
   `nodes`) is automatically registered as a reusable variable. These can be used in any valid **content field** within a
   node.
 * **`nodes` list**: This is a required list of node objects that will be executed in order.
@@ -158,10 +161,10 @@ The following catalog describes available node types. `WorkflowManager` register
   string output from that script as the nodes output.
 * **`GetCustomFile`**: Loads a `.txt` file from disk and places its content into the node's output. Its `filepath` field
   supports variables. Use `{Discussion_Directory}` for per-discussion state and `{YYYY_MM_DD}` for dated files.
-* **`SaveCustomFile`**: Writes string content to a local text file. Its `filepath` and `content` fields support
-  variables. Use `{Discussion_Directory}` for per-discussion state so custom files follow built-in memory's optional
+* [`SaveCustomFile`](Nodes/SaveCustomFile.md) is **Experimental**. It writes plaintext and overwrites by default.
+  Back up the target first. Its `filepath` and `content` fields support variables. Use `{Discussion_Directory}` for per-discussion state so custom files follow built-in memory's optional
   API-key scope. The node's output is a success or error message.
-* **`ImageProcessor`**: Generates a text description from an image provided by the user.
+* **`ImageProcessor`**: Describes images across the supplied history, including tool results.
 * **`StaticResponse`**: Returns a hardcoded string from its `content` field. Can act as a responder node and supports
   streaming.
 
@@ -183,12 +186,12 @@ The following catalog describes available node types. `WorkflowManager` register
 
 * **`CustomWorkflow`**: Executes another workflow file, allowing for modular logic.
 * **`ConditionalCustomWorkflow`**: Runs a specific sub-workflow based on the value of a variable.
-* **`WorkflowLock`**: Pauses execution if a named lock is active, preventing race conditions.
+* **`WorkflowLock`**: Stops this workflow immediately if the named lock is already active.
 
 #### Memory System Nodes
 
-* **`QualityMemory`**: The primary node for creating and updating long-term vector and file-based memories. It runs in
-  the background and produces no direct output.
+* **`QualityMemory`**: Creates vector or file-based memories for the active discussion. Place it before a search
+  to include new facts in the current reply or after the responder to defer the work.
 * **`VectorMemorySearch`**: Searches the vector memory database to retrieve relevant information (RAG). Uses keyword
   full-text search by default, with optional embedding-based semantic or hybrid modes via `searchMode`.
 * **`FullChatSummary`**: Retrieves the single "rolling summary" of the entire conversation.
@@ -239,15 +242,17 @@ defined variable within the Wilmer system, that will not work. At best, they cou
 
 #### Date & Time Variables
 
-* `{todays_date_pretty}`: e.g., "September 13, 2025"
-* `{todays_date_iso}`: e.g., "2025-09-13"
-* `{current_time_12h}`: e.g., "04:30 PM"
+* `{todays_date_pretty}`: e.g., "January 01, 2026"
+* `{todays_date_iso}`: e.g., "2026-01-01"
+* `{current_time_12h}`: e.g., "4:30 PM"
 * `{current_time_24h}`: e.g., "16:30"
-* `{current_month_full}`: e.g., "September"
-* `{current_day_of_week}`: e.g., "Saturday"
-* `{current_day_of_month}`: e.g., "13"
+* `{current_month_full}`: e.g., "January"
+* `{current_day_of_week}`: e.g., "Thursday"
+* `{current_day_of_month}`: e.g., "01"
 
 #### Conversation History Variables
+
+For XML dialogue and tool results, see [Conversation XML and tool results](Workflow_Variables.md#conversation-xml-and-tool-results).
 
 The system provides variables for the last 1, 2, 3, 4, 5, 10, and 20 turns of the conversation.
 
@@ -265,10 +270,8 @@ The system provides variables for the last 1, 2, 3, 4, 5, 10, and 20 turns of th
 
 * `{time_context_summary}`: A natural language summary of the conversation's timeline (e.g., "The user started this
   conversation a few minutes ago").
-* `{current_chat_summary}`: **Warning: UNAVAILABLE VARIABLE:** The code review confirms that the helper function
-  `generate_chat_summary_variables` that populates this is **not called** by the main variable generation logic. **Do
-  not use `{current_chat_summary}`** as it will not be substituted. To get the summary, you must use a dedicated node
-  like `GetCurrentSummaryFromFile`.
+* `{current_chat_summary}` is **unavailable**. The main variable generation path does not populate it.
+  Use `GetCurrentSummaryFromFile` to retrieve the summary.
 
 #### Special Placeholders (Context-Specific)
 
@@ -296,7 +299,8 @@ and cannot be a variable.
 
 #### Fields that SUPPORT variables (Content)
 
-Below are the only fields that support variables. Any other fields on nodes will not replace variables within them.
+Common content fields include the following. For early substitution in `endpointName` and `preset`, see
+[Workflow Variables](Workflow_Variables.md).
 
 * `prompt`
 * `systemPrompt`
@@ -336,10 +340,8 @@ To make the child workflow supply the main response, mark its calling `CustomWor
 the parent. The child can then select its own responder. A child flag alone cannot override a non-responder parent:
 the parent forces that child into non-responder mode and captures its result, leaving Node 4 as the main responder.
 
-**In the vast majority of cases, you do not need to include returnToUser on any node, and do not need to set it to
-true. That field was specifically created for a very niche use-case where the user would want to have work continue
-after a response was sent, such as the lengthy process of generating memories, while a workflow lock node allows the
-user to continue talking to the LLM in the meantime. As such, do not use this unless you are CERTAIN you need it.**
+**Leave `returnToUser` unset unless you need an earlier responder.** For example, a workflow can stream
+a reply and then generate memories. A buffered request can still wait for the remaining work.
 
 #### Important note about `allowTools`
 
@@ -349,18 +351,18 @@ to the backend LLM. Like `returnToUser`, this property only makes sense on the r
 frontend. Enabling it on non-responding nodes has no useful effect because tool call responses from internal nodes have
 no path back to the frontend. It is also actively risky on non-responders: if the model emits a tool call during an
 internal step (a reasoner, a summarizer), that node's output becomes a tool-call payload instead of the text the rest
-of the workflow expects. If the frontend request does not include tool definitions, this flag has no effect.
+of the workflow expects. With `allowTools` enabled, an OpenAI chat request can also set `tool_choice: "none"`
+to discard proposals even when it supplies no tool definitions.
 
-How the node delivers the conversation matters for multi-round tool flows. A node that uses an authored `prompt`
-(embedding the conversation as text via variables) sends the backend a single user message; earlier tool calls and
-their results arrive inside that text rather than as native tool messages, which degrades a model's willingness to
-emit real tool calls on the round after a tool result. For those nodes, set `appendNativeToolExchange` (see
-Workflow_Features.md, Tool Call Passthrough) so the live tool exchange is delivered natively after the authored
-prompt. Collection-mode nodes (no `prompt`) already send native tool history and do not need it.
+The shared General and Task workflows place tool history inside the
+[XML conversation prompt](Workflow_Variables.md#conversation-xml-and-tool-results).
+If a chat model needs native tool messages, use a node with an empty prompt or a legacy
+authored prompt with `appendNativeToolExchange` on a compatible backend. Keep native delivery
+separate from XML variables mode. Test the model on a follow-up after a tool result.
 
 When using local models that produce capitalized tool call function names (e.g., `Glob` instead of `glob`), set
 `"lowercaseToolCallFunctionNames": true` on the same responding node to normalize the casing before it reaches the
-frontend. This is off by default because some frontends (e.g., Claude Code) require the original casing.
+frontend. An explicit function name in `tool_choice` keeps its casing. This is off by default because some frontends (e.g., Claude Code) require the original casing.
 
 ### Conversation chunk processing
 

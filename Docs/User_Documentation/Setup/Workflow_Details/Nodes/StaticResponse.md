@@ -67,22 +67,24 @@ The `StaticResponse` node can be used in two primary ways.
 Here, the first node provides a static system prompt, which the second `Standard` node then uses to answer the user's
 question.
 
-Partial workflow example: supply any omitted `endpointName` and `preset` fields for LLM nodes before running it.
+This example uses the `_example_users` endpoint collection. Configure `Responder-Endpoint` or substitute your
+own endpoint and preset.
 
 ```json
 {
   "nodes": [
     {
-      "title": "Set Persona",
+      "title": "Set Response Instructions",
       "type": "StaticResponse",
-      "content": "You are a helpful IT support assistant. Your role is to provide clear, step-by-step technical guidance. Be concise, accurate, and prioritize actionable solutions."
+      "content": "Give clear, step-by-step troubleshooting instructions. Include a check after each step."
     },
     {
       "title": "System Information Response",
       "type": "Standard",
       "systemPrompt": "{agent1Output}",
-      "prompt": "Analyze the user's query and provide a direct response.",
-      "endpointName": "Creative-Fast-Endpoint",
+      "prompt": "{chat_user_prompt_last_one}",
+      "endpointName": "Responder-Endpoint",
+      "preset": "Responder-Endpoint",
       "returnToUser": true
     }
   ]

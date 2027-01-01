@@ -1,4 +1,5 @@
-# /Middleware/llmapis/handlers/base/base_api_transport.py
+# Middleware/llmapis/handlers/base/base_api_transport.py
+"""Share provider POST retries, cancellation and response cleanup."""
 
 import time
 from typing import Any, Dict, Optional
@@ -246,7 +247,7 @@ class BaseApiTransport:
         except (requests.exceptions.RequestException, ConnectionError, OSError):
             if request_id and cancellation_service.is_cancelled(request_id):
                 return None
-            logger.error("Non-streaming request failed in %s.", self.__class__.__name__, exc_info=True)
+            logger.error("Non-streaming request failed in %s.", self.__class__.__name__)
             raise
         except Exception:
             logger.error("Unexpected error in %s.", self.__class__.__name__, exc_info=True)

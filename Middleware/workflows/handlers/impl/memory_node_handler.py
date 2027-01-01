@@ -1,16 +1,21 @@
 # Middleware/workflows/handlers/impl/memory_node_handler.py
+"""Route memory nodes and update rolling summaries from saved memory chunks."""
 
 from dataclasses import replace as dc_replace
 from typing import Any, Callable
 
+from Middleware.exceptions.invalid_llm_response_error import InvalidLlmResponseError
 from Middleware.services.llm_dispatch_service import LLMDispatchService
-from Middleware.services.memory_service import MemoryService
+from Middleware.services.memory_service import MemoryService, get_summary_lock
 from Middleware.utilities.config_utils import get_discussion_chat_summary_file_path, get_discussion_memory_file_path
 from Middleware.utilities.file_utils import read_chunks_with_hashes, update_chunks_with_hashes
 from Middleware.utilities.hashing_utils import extract_text_blocks_from_hashed_chunks
+from Middleware.utilities.memory_source_utils import has_usable_memory
+from Middleware.utilities.recovery_utils import report_degradation
+from Middleware.utilities.streaming_utils import stream_static_content
 from Middleware.workflows.handlers.base.base_workflow_node_handler import BaseHandler
-from Middleware.workflows.models.execution_context import ExecutionContext
-from Middleware.workflows.tools.slow_but_quality_rag_tool import SlowButQualityRAGTool
+from Middleware.workflows.models.execution_context import ExecutionContext, defer_chunk_memory
+from Middleware.workflows.tools.slow_but_quality_rag_tool import SlowButQualityRAGTool, fill_memory_prompt
 
 from Middleware.utilities.sensitive_logging_utils import get_sensitive_logger
 
@@ -60,7 +65,8 @@ class MemoryNodeHandler(BaseHandler):
             context (ExecutionContext): The runtime context for the current node.
 
         Returns:
-            Any: The result of the memory operation.
+            Any: The result of the memory operation. File readers and rolling summaries
+                return token generators when responding to a streaming request.
         """
         node_type = context.config.get("type")
         logger.debug(f"MemoryNodeHandler handling node of type: {node_type}")
@@ -124,33 +130,14 @@ class MemoryNodeHandler(BaseHandler):
                                                                  encryption_key=context.encryption_key,
                                                                  api_key_hash=context.api_key_hash)
 
-        elif node_type == "GetCurrentSummaryFromFile":
-            if not context.discussion_id:
-                return "There is not yet a summary file"
-            return self.memory_service.get_current_summary(context.discussion_id,
-                                                             encryption_key=context.encryption_key,
-                                                             api_key_hash=context.api_key_hash)
-
-        elif node_type == "GetCurrentMemoryFromFile":
-            if not context.discussion_id:
-                return "There are not yet any memories"
-            memories = self.memory_service.get_current_memories(context.discussion_id,
-                                                                  encryption_key=context.encryption_key,
-                                                                  api_key_hash=context.api_key_hash)
-            custom_delimiter = context.config.get("customDelimiter", "--ChunkBreak--")
-            return custom_delimiter.join(memories)
-
-        elif node_type == "GetCurrentStateDocument":
-            if not context.discussion_id:
-                return "No state document has been created yet"
-            return self.memory_service.get_current_state_document(context.discussion_id,
-                                                                  encryption_key=context.encryption_key,
-                                                                  api_key_hash=context.api_key_hash)
+        elif node_type in ("GetCurrentSummaryFromFile", "GetCurrentMemoryFromFile", "GetCurrentStateDocument"):
+            result = self._read_current_file(context)
+            return stream_static_content(result) if context.stream else result
 
         elif node_type == "chatSummarySummarizer":
-            if not context.discussion_id:
-                return "There is not yet a summary file"
-            return self._handle_process_chat_summary(context)
+            result = (self._handle_process_chat_summary(context) if context.discussion_id
+                      else "There is not yet a summary file")
+            return stream_static_content(result) if context.stream else result
 
         elif node_type == "WriteCurrentSummaryToFileAndReturnIt":
             return self._save_summary_to_file(context)
@@ -161,20 +148,58 @@ class MemoryNodeHandler(BaseHandler):
         else:
             raise ValueError(f"MemoryNodeHandler received unhandled node type: {node_type}")
 
+    def _read_current_file(self, context: ExecutionContext) -> str:
+        """Read optional discussion context without treating access failure as absence.
+
+        Args:
+            context (ExecutionContext): Reader configuration and discussion credentials.
+
+        Returns:
+            str: Saved text, the node's usual missing-data value or empty text on access failure.
+        """
+        node_type = context.config["type"]
+        try:
+            if node_type == "GetCurrentSummaryFromFile":
+                if not context.discussion_id:
+                    return "There is not yet a summary file"
+                return self.memory_service.get_current_summary(
+                    context.discussion_id, encryption_key=context.encryption_key, api_key_hash=context.api_key_hash)
+            if node_type == "GetCurrentMemoryFromFile":
+                if not context.discussion_id:
+                    return "There are not yet any memories"
+                memories = self.memory_service.get_current_memories(
+                    context.discussion_id, encryption_key=context.encryption_key, api_key_hash=context.api_key_hash)
+                return context.config.get("customDelimiter", "--ChunkBreak--").join(memories)
+            if not context.discussion_id:
+                return "No state document has been created yet"
+            return self.memory_service.get_current_state_document(
+                context.discussion_id, encryption_key=context.encryption_key, api_key_hash=context.api_key_hash)
+        except OSError:
+            report_degradation("Discussion memory",
+                               "Cannot read the requested file. Continuing without it. Check storage access.")
+            return ""
+
     def _handle_memory_file(self, context: ExecutionContext, force_file_memory: bool = False) -> Any:
         """
         Delegates to the RAG tool to handle the full memory creation workflow.
 
         Args:
             context (ExecutionContext): The runtime context for the current node.
+            force_file_memory (bool): Use file storage even for a vector discussion.
 
         Returns:
             Any: The result from the memory creation process.
         """
-        return self.slow_but_quality_rag_service.handle_discussion_id_flow(context, force_file_memory)
+        try:
+            return self.slow_but_quality_rag_service.handle_discussion_id_flow(context, force_file_memory)
+        except (OSError, InvalidLlmResponseError):
+            report_degradation("Discussion memory", "Update deferred. Check storage and the memory endpoint.")
+            defer_chunk_memory()
+            return None
 
     def _save_summary_to_file(self, context: ExecutionContext, summary_override: str = None,
-                              last_hash_override: str = None) -> Any:
+                              last_hash_override: str = None, *,
+                              expected_summary: list[tuple[str, str]] | None = None) -> str | None:
         """
         Saves a generated chat summary to its dedicated file.
 
@@ -184,9 +209,11 @@ class MemoryNodeHandler(BaseHandler):
                 from the context. Defaults to None.
             last_hash_override (str, optional): A hash to associate with the summary
                 instead of the latest one from the memory file. Defaults to None.
+            expected_summary (list | None): Required predecessor for an automatic update.
+                Explicit saves omit this check.
 
         Returns:
-            Any: The summary string that was saved.
+            str | None: The saved text, the input in stateless mode or None if another update won.
         """
         if summary_override is None:
             if "input" not in context.config:
@@ -199,111 +226,107 @@ class MemoryNodeHandler(BaseHandler):
         if context.discussion_id is None:
             return summary
 
-        memory_filepath = get_discussion_memory_file_path(context.discussion_id, api_key_hash=context.api_key_hash)
-        hashed_chunks = read_chunks_with_hashes(memory_filepath, encryption_key=context.encryption_key)
+        with get_summary_lock(context.discussion_id, context.api_key_hash):
+            if last_hash_override is None:
+                memory_filepath = get_discussion_memory_file_path(context.discussion_id, api_key_hash=context.api_key_hash)
+                hashed_chunks = read_chunks_with_hashes(memory_filepath, encryption_key=context.encryption_key)
+                if not hashed_chunks:
+                    raise ValueError("Cannot save summary without a last hash and no memory chunks exist.")
+                last_hash_override = hashed_chunks[-1][1]
 
-        if last_hash_override is None:
-            if not hashed_chunks:
-                raise ValueError("Cannot save summary without a last hash and no memory chunks exist.")
-            last_chunk = hashed_chunks[-1]
-            _, old_hash = last_chunk
-            last_chunk_with_hash = (summary, old_hash)
-        else:
-            last_chunk_with_hash = (summary, last_hash_override)
+            filepath = get_discussion_chat_summary_file_path(context.discussion_id, api_key_hash=context.api_key_hash)
+            if expected_summary is not None:
+                current = read_chunks_with_hashes(filepath, encryption_key=context.encryption_key)
+                if current != expected_summary:
+                    return None
 
-        chunks_to_write = [last_chunk_with_hash]
-        logger.debug(f"Saving summary to file:\n{summary}")
-
-        filepath = get_discussion_chat_summary_file_path(context.discussion_id, api_key_hash=context.api_key_hash)
-        update_chunks_with_hashes(chunks_to_write, filepath, "overwrite", encryption_key=context.encryption_key)
-
+            logger.debug(f"Saving summary to file:\n{summary}")
+            update_chunks_with_hashes([(summary, last_hash_override)], filepath, "overwrite",
+                                      encryption_key=context.encryption_key)
         return summary
 
-    def _handle_process_chat_summary(self, context: ExecutionContext) -> Any:
-        """
-        Manages an iterative, multi-turn chat summarization process.
+    @staticmethod
+    def _dispatch_summary(context: ExecutionContext) -> str | None:
+        """Generate a recap without discarding an accepted summary on provider failure.
 
         Args:
-            context (ExecutionContext): The runtime context for the current node.
+            context (ExecutionContext): Node and prompts for this update.
 
         Returns:
-            Any: The final, updated chat summary.
+            str | None: Complete text, or None to keep the current bookmark.
         """
-        memory_chunks_with_hashes = self.memory_service.get_latest_memory_chunks_with_hashes_since_last_summary(
-            context.discussion_id, encryption_key=context.encryption_key, api_key_hash=context.api_key_hash)
-        current_chat_summary = self.memory_service.get_current_summary(
-            context.discussion_id, encryption_key=context.encryption_key, api_key_hash=context.api_key_hash)
-
-        if not memory_chunks_with_hashes:
-            return current_chat_summary
-
-        system_prompt_template = context.config.get('systemPrompt', '')
-        prompt_template = context.config.get('prompt', '')
-        minMemoriesPerSummary = context.config.get('minMemoriesPerSummary', 3)
-        max_memories_per_loop = context.config.get('loopIfMemoriesExceed', 3)
-
-        if '[CHAT_SUMMARY]' not in system_prompt_template and '[CHAT_SUMMARY]' not in prompt_template and \
-                '[LATEST_MEMORIES]' not in system_prompt_template and '[LATEST_MEMORIES]' not in prompt_template:
+        try:
             summary = LLMDispatchService.dispatch(context=context)
-            self._save_summary_to_file(context, summary_override=summary)
+        except (OSError, InvalidLlmResponseError):
+            summary = None
+        if has_usable_memory(summary, context.messages):
             return summary
+        report_degradation("Chat summary", "No usable update. Keeping saved progress. Check the memory endpoint.")
+        return None
 
-        # Process memories in batches rather than all at once. Each LLM call is bounded
-        # by the context window; batching ensures no single call is overloaded when a
-        # large backlog of unprocessed memories exists. The rolling summary is updated
-        # after each batch so that each subsequent call can reference up-to-date context.
-        while len(memory_chunks_with_hashes) > max_memories_per_loop:
-            batch_chunks = memory_chunks_with_hashes[:max_memories_per_loop]
-            self._summarize_batch(context, batch_chunks, system_prompt_template, prompt_template,
-                                  current_chat_summary)
-
-            memory_chunks_with_hashes = memory_chunks_with_hashes[max_memories_per_loop:]
-            current_chat_summary = self.memory_service.get_current_summary(
-                context.discussion_id, encryption_key=context.encryption_key, api_key_hash=context.api_key_hash)
-
-        # Only summarize the remaining memories if there are enough of them. Generating
-        # a summary from too few new chunks would produce thin or near-duplicate output
-        # relative to the existing summary. The workflow waits until the minimum
-        # accumulation threshold is reached before triggering a new LLM call.
-        if memory_chunks_with_hashes and len(memory_chunks_with_hashes) >= minMemoriesPerSummary:
-            return self._summarize_batch(context, memory_chunks_with_hashes, system_prompt_template,
-                                         prompt_template, current_chat_summary)
-
-        return current_chat_summary
-
-    def _summarize_batch(self, context: ExecutionContext, batch_chunks, system_prompt_template: str,
-                         prompt_template: str, current_chat_summary: str) -> str:
-        """
-        Dispatches one summary LLM call for a batch of memory chunks and persists it.
-
-        Substitutes [CHAT_SUMMARY] and [LATEST_MEMORIES] into the prompt templates,
-        dispatches with a temporary config, and saves the result keyed to the
-        batch's last hash.
+    def _handle_process_chat_summary(self, context: ExecutionContext) -> str:
+        """Use the same saved summary for the prompt, batch selection and publication check.
 
         Args:
-            context (ExecutionContext): The runtime context for the current node.
-            batch_chunks: The (text, hash) memory chunks to summarize.
-            system_prompt_template (str): The node's system prompt template.
-            prompt_template (str): The node's prompt template.
-            current_chat_summary (str): The rolling summary to substitute in.
+            context (ExecutionContext): Node configuration and discussion credentials.
 
         Returns:
-            str: The new summary returned by the LLM.
+            str: Latest accepted text, the missing-summary value for a new discussion,
+                or empty text when the summary cannot be read.
         """
-        latest_memories_chunk = '\n------------\n'.join([chunk for chunk, _ in batch_chunks])
-        last_hash = batch_chunks[-1][1]
+        current = ""
+        try:
+            snapshot = self.memory_service.get_summary_chunks(
+                context.discussion_id, encryption_key=context.encryption_key, api_key_hash=context.api_key_hash)
+            current = snapshot[0][0] if snapshot else "There is not yet a summary file"
+            pending = self.memory_service.get_latest_memory_chunks_with_hashes_since_last_summary(
+                context.discussion_id, encryption_key=context.encryption_key, api_key_hash=context.api_key_hash,
+                summary_chunks=snapshot)
+        except OSError:
+            report_degradation("Chat summary", "Cannot read summary inputs. Update deferred. Check storage access.")
+            return current
 
-        updated_system_prompt = system_prompt_template.replace("[CHAT_SUMMARY]", current_chat_summary).replace(
-            "[LATEST_MEMORIES]", latest_memories_chunk)
-        updated_prompt = prompt_template.replace("[CHAT_SUMMARY]", current_chat_summary).replace(
-            "[LATEST_MEMORIES]", latest_memories_chunk)
+        if not pending:
+            return current
 
-        temp_config = {**context.config, 'systemPrompt': updated_system_prompt, 'prompt': updated_prompt}
-        temp_context = dc_replace(context, config=temp_config)
-        summary = LLMDispatchService.dispatch(context=temp_context)
+        system_prompt = context.config.get("systemPrompt", "")
+        prompt = context.config.get("prompt", "")
+        rolling = any(token in system_prompt or token in prompt for token in ("[CHAT_SUMMARY]", "[LATEST_MEMORIES]"))
+        batch_size = max(1, context.config.get("loopIfMemoriesExceed", 3)) if rolling else len(pending)
+        minimum = context.config.get("minMemoriesPerSummary", 3) if rolling else 1
 
-        self._save_summary_to_file(context, summary_override=summary, last_hash_override=last_hash)
-        return summary
+        for start in range(0, len(pending), batch_size):
+            remaining = len(pending) - start
+            if remaining <= batch_size and remaining < minimum:
+                break
+            batch = pending[start:start + batch_size]
+            request = context
+            if rolling:
+                values = {"[CHAT_SUMMARY]": current,
+                          "[LATEST_MEMORIES]": '\n------------\n'.join(text for text, _ in batch)}
+                request = dc_replace(context, config={
+                    **context.config, "systemPrompt": fill_memory_prompt(system_prompt, values),
+                    "prompt": fill_memory_prompt(prompt, values),
+                })
+            summary = self._dispatch_summary(request)
+            if summary is None:
+                break
+
+            last_hash = batch[-1][1]
+            try:
+                saved = self._save_summary_to_file(context, summary_override=summary, last_hash_override=last_hash,
+                                                   expected_summary=snapshot)
+                if saved is None:
+                    # A competing save invalidates the rest of this batch plan.
+                    return self.memory_service.get_current_summary(
+                        context.discussion_id, encryption_key=context.encryption_key, api_key_hash=context.api_key_hash)
+            except OSError:
+                report_degradation("Chat summary",
+                                   "Cannot publish the update. Keeping saved progress. Check storage access.")
+                break
+            current = summary
+            snapshot = [(summary, last_hash)]
+        return current
 
     def _handle_full_chat_summary(self, context: ExecutionContext):
         """
@@ -319,8 +342,8 @@ class MemoryNodeHandler(BaseHandler):
         """
         if context.discussion_id is not None:
             if context.config.get("isManualConfig"):
-                filepath = get_discussion_chat_summary_file_path(context.discussion_id, api_key_hash=context.api_key_hash)
-                summary_chunk = read_chunks_with_hashes(filepath, encryption_key=context.encryption_key)
+                summary_chunk = self.memory_service.get_summary_chunks(
+                    context.discussion_id, encryption_key=context.encryption_key, api_key_hash=context.api_key_hash)
                 return extract_text_blocks_from_hashed_chunks(summary_chunk) if summary_chunk else "No summary found"
 
             self._handle_memory_file(context, force_file_memory=True)
@@ -328,8 +351,8 @@ class MemoryNodeHandler(BaseHandler):
             mem_filepath = get_discussion_memory_file_path(context.discussion_id, api_key_hash=context.api_key_hash)
             hashed_memory_chunks = read_chunks_with_hashes(mem_filepath, encryption_key=context.encryption_key)
 
-            sum_filepath = get_discussion_chat_summary_file_path(context.discussion_id, api_key_hash=context.api_key_hash)
-            hashed_summary_chunk = read_chunks_with_hashes(sum_filepath, encryption_key=context.encryption_key)
+            hashed_summary_chunk = self.memory_service.get_summary_chunks(
+                context.discussion_id, encryption_key=context.encryption_key, api_key_hash=context.api_key_hash)
 
             index = self.memory_service.find_how_many_new_memories_since_last_summary(hashed_summary_chunk,
                                                                                       hashed_memory_chunks)
@@ -345,13 +368,8 @@ class MemoryNodeHandler(BaseHandler):
         """
         Handles the QualityMemory node by invoking the correct memory creation process.
 
-        This will trigger the full persistent memory creation workflow if a discussionId
-        is present. Without one it falls back to the stateless in-memory parser, but only
-        when the user actually configured 'recentMemoryToolWorkflow'; otherwise the node
-        no-ops, because a memory WRITER with no discussion to write to has nothing to do.
-        (Previously an unset tool workflow made the fallback try to load '<folder>/.json'
-        and crash the post-responder chain whenever a request arrived without a
-        [DiscussionId] tag.)
+        Persistent memory needs a discussion ID. Without one, use the stateless
+        parser only when the user configured 'recentMemoryToolWorkflow'.
 
         Args:
             context (ExecutionContext): The runtime context for the current node.

@@ -18,21 +18,22 @@ read or written for it. Use ids made of letters, digits, dots, dashes, and under
 
 WilmerAI's memory consists of four components. Each is stored in a separate file and linked by a unique discussion ID.
 
-* **Long-Term Memory File (`<id>_memories.json`)**: This file stores chronological summaries of the conversation. The
+* **Long-Term Memory File (`memories.json`)**: This file stores chronological summaries of the conversation. The
   system periodically reviews the chat history, divides it into chunks, and uses an LLM to summarize each chunk. This
   forms the backbone of the conversation's timeline.
-* **Rolling Chat Summary (`<id>_chat_summary.json`)**: This file contains a single, continuously updated summary of the
+* **Rolling Chat Summary (`chat_summary.json`)**: This file contains a single, continuously updated summary of the
   entire conversation. It synthesizes the chunks from the Long-Term Memory File to provide a high-level overview.
-* **Searchable Vector Memory (`vector_memory.db`, stored in the discussion's folder; a legacy `<id>_vector_memory.db`
-  at the old `Public/` location keeps being used if present)**: A dedicated full-text search database for the discussion. When
+* **Searchable Vector Memory (`vector_memory.db`)**: A full-text search database for the discussion. When
   a memory is created, it can be stored here with structured metadata (**title, summary, entities, key phrases**) and
   indexed for full-text keyword search (SQLite FTS5 with BM25 ranking) to retrieve relevant information based on a query.
-* **State Document (`state_document.md`)**: An optional, continuously updated markdown document holding the current,
-  ground-truth state of the conversation's subject matter, a "what is true right now" snapshot. Where the other
-  components record history, the state document records the present: when a fact changes, its entry is replaced. It is
-  designed to be injected into every response rather than searched, and its structure (a user profile, roleplay world
-  state, project status, etc.) is defined entirely by the prompts of a user-configured merge workflow. The file is
-  plain, hand-editable markdown, updated by the vector memory pipeline when `useStateDocument` is enabled.
+* **State Document (`state_document.md`)**: An optional Markdown snapshot of current information such as
+  project milestones. [Experimental automatic updates](#the-state-document) can overwrite manual edits.
+  Back up your document separately before use.
+
+New vector databases use `vector_memory.db` in the discussion folder. Without an API key, if that
+file is absent, Wilmer continues using an existing `Public/<id>_vector_memory.db` under the project
+root or working directory, in that order. SQLite text and metadata remain readable even with
+per-user encryption enabled.
 
 -----
 
@@ -57,12 +58,15 @@ These nodes analyze chat history and write data to the memory files.
     "name": "Create/Update Vector Memories"
   }
   ```
-* **`ChatSummarySummarizer`**: This node updates the **Rolling Chat Summary**. It processes new chunks from the
-  long-term memory file and integrates them into the existing summary.
+* **`chatSummarySummarizer`**: This node updates the **Rolling Chat Summary**. It processes new chunks from the
+  long-term memory file and integrates them into the existing summary. This example uses `_example_users`.
   ```json
   {
     "id": "update_rolling_summary_node",
     "type": "chatSummarySummarizer",
+    "endpointName": "Memory-Generation-Endpoint",
+    "preset": "Memory-Generation-Endpoint",
+    "prompt": "Update the summary below using the new memories.\n[CHAT_SUMMARY]\n\nNew memories:\n[LATEST_MEMORIES]",
     "name": "Update Rolling Chat Summary",
     "minMemoriesPerSummary": 3,
     "loopIfMemoriesExceed": 3
@@ -109,7 +113,7 @@ memories before reading.
   ```
 
 * **`GetCurrentMemoryFromFile`** (Pure/Fast Reader)
-  Performs a direct read of the Long-Term Memory File (`_memories.json`) and returns all memory chunks
+  Performs a direct read of the Long-Term Memory File (`memories.json`) and returns all memory chunks
   joined into a single string. Use this when you need the full, raw contents of the memory file for
   processing or display without triggering any updates.
 
@@ -122,7 +126,7 @@ memories before reading.
   ```
 
 * **`GetCurrentSummaryFromFile`** (Pure/Fast Reader)
-  Performs a direct read of the Rolling Chat Summary file (`_chat_summary.json`).
+  Performs a direct read of the Rolling Chat Summary file (`chat_summary.json`).
 
   ```json
   {
@@ -182,19 +186,15 @@ memories before reading.
 
 ## Performance: Separating Reading from Writing
 
-The separation of creator and reader nodes is for performance. Writing and summarizing memories is time-consuming. This
-design allows a workflow to provide a response to the user immediately, while memory processing occurs in a background
-process, often managed with **Workflow Locks**.
+Writing and summarizing memories can take time. To stream a reply before generating new memories,
+place the memory writer after the responder. Buffered requests still wait for the workflow to finish.
 
 A typical high-performance flow is as follows:
 
 1. **Read Memory:** A fast reader node (`VectorMemorySearch`, `GetCurrentSummaryFromFile`) pulls existing context.
 2. **AI Responds:** The primary LLM generates a response using the context.
-3. **Workflow Lock:** The workflow locks after delivering the response to the user.
-4. **Create Memory:** A creator node (like `QualityMemory`) runs in a non-blocking background process to analyze the
-   latest exchange and update memory files for the next turn.
-
-This architecture allows for a responsive chat experience by not blocking the user response on memory processing.
+3. **Workflow Lock:** An optional lock coordinates updates.
+4. **Create Memory:** A creator node like `QualityMemory` checks the supplied history and writes memories when due.
 
 -----
 
@@ -219,16 +219,12 @@ sends command messages (like system instructions) in recent turns that should no
 
 ### Consolidation Workflow
 
-If you want to regenerate all memories with different chunking (for example, fewer but larger chunks), you can:
+**Experimental manual reset.** To change the size of regenerated chunks, adjust `chunkEstimatedTokenSize`.
+Stop Wilmer and make an independent backup before removing any data. Follow
+[Regenerating Memories](#maintenance-regenerating-memories) for the matching files and history requirements.
 
-1. Delete the memory file for the discussion.
-2. Adjust `chunkEstimatedTokenSize` to a larger value.
-3. Let the system regenerate memories from the full conversation history.
-
-When the memory file does not exist on disk, the message count threshold is disabled and only the token threshold
-applies. This consolidation mode allows the system to create appropriately sized chunks from the full history without
-being limited by the per-message threshold. Once the file is created (which happens automatically on the first memory
-check after deletion), subsequent messages will use the standard mode with both thresholds.
+When the memory file is absent, only the token threshold applies. Once the file exists, subsequent checks can
+use both the message and token thresholds.
 
 -----
 
@@ -243,6 +239,9 @@ This flag determines the **default behavior of the `QualityMemory` node**.
 
 * If `true`, the `QualityMemory` node will create **vector memories**.
 * If `false`, the `QualityMemory` node will create **file-based memories**.
+
+When a vector extraction workflow finds no new facts, return `[]` alone. A blank or output-limited reply
+leaves that chunk pending. See [vector extraction results](../Setup/Workflow_Details/Nodes/Memory_Nodes/Vector_QualityMemory.md#vector-extraction-results).
 
 This flag **does not disable the file-based memory system**. Nodes like `RecentMemory` and `FullChatSummary` will *
 *always** trigger the creation of file-based memories when their update cycle is run, regardless of this setting. This
@@ -288,11 +287,10 @@ Annotated JSON example. Remove comments before saving it as a configuration file
   // ====================================================================
   // == State Document Configuration (vector memory path only)
   // ====================================================================
-  // When enabled, newly stored vector memories are also merged into the
-  // discussion's state document by the named workflow.
+  // Experimental. Back up the document first. Automatic merges can overwrite hand edits.
   "useStateDocument": true,
   "stateDocumentWorkflowName": "my-state-document-workflow",
-  // Reject merge outputs smaller than this fraction of the current document.
+  // Applies only to documents over 500 characters. Reject results below this fraction of the old length.
   // Set to 0 to disable the shrink guard.
   "stateDocumentMinRetentionRatio": 0.5,
   // ====================================================================
@@ -336,7 +334,7 @@ Requirements and behavior:
   embedding table automatically; nothing about existing memories is modified.
 * **Bulk backfill (optional)**: users with years of memories can embed the whole backlog at once with the
   standalone `Scripts/backfill_embeddings.py` script, pointing it directly at a `vector_memory.db`
-  file. This is a convenience only; the lazy backfill reaches the same state over time.
+  file. Both methods send readable memory text to the selected embeddings endpoint. Check the destination first.
 * **Model switches are safe**: embeddings are stored per-model. Changing embedding models never destroys previous
   vectors: search simply uses the current model's vectors, un-embedded memories remain findable via keyword
   search, and switching back to a previous model reuses its stored vectors immediately.
@@ -346,26 +344,37 @@ Requirements and behavior:
 
 ### The State Document
 
+**Experimental automatic replacement.** Bugs or model errors can erase hand edits to
+`state_document.md`. Keep independent copies before enabling updates. Retain the original profile
+and exact API key for encrypted files.
+
 When `useStateDocument` is `true` and the vector memory path is active, every batch of newly stored vector memories is
 also merged into `state_document.md` by the workflow named in `stateDocumentWorkflowName`. The merge workflow receives
 the new facts as `{agent1Input}` and the current document as `{agent2Input}`, and its final output replaces the
-document on disk. Safety guards reject empty or drastically shrunken merge outputs, and the previous version is always
-kept as `state_document.md.bak`. Retrieval is done with the `GetCurrentStateDocument` node.
+document on disk. Wilmer rejects empty results. For documents over 500 characters, the default guard
+also rejects results less than half as long. Set `stateDocumentMinRetentionRatio` to zero to
+disable this length check. Read the saved document with `GetCurrentStateDocument`.
 
-The document's sections are defined by the merge workflow's prompts, so the same mechanism supports an assistant
-maintaining a profile of the user's life, a roleplay maintaining world state and characters, or any other "current
-state" a persona needs to keep straight. See the memory nodes guide (`Setup/Workflow_Details/Workflow_Nodes_Memories.md`)
-for full details, and the `_example_assistant_with_vector_memory` workflow folder for a working example.
+The first write creates no backup. Before replacing an existing file, Wilmer copies its bytes to
+`state_document.md.bak`, replacing any previous backup. A plaintext version stays plaintext in that
+copy even if the new document is encrypted.
 
-In that example, vector memories, the state document, its backup, timestamps, and file-memory artifacts all use the
-canonical API-key and discussion directory. The `personaDir/user-persona.txt` and `assistant-persona.txt` files are
-different: they are read-only configuration inputs shared by every request that selects the same workflow config.
-Do not place client-specific private information in those shared files on a multi-client instance. A client-specific
-profile should live under `{Discussion_Directory}` or be represented by the isolated state document.
+Your merge workflow defines the sections. For example, it can replace an outdated milestone with its new status
+while keeping unresolved questions. Enabling this feature starts with newly processed facts. It does not rebuild
+the document from earlier memories. See the [memory node guide](../Setup/Workflow_Details/Workflow_Nodes_Memories.md).
+
+The document and backup use the discussion directory. An API key selects a separate directory.
+State document writes require both a key and `encryptUsingApiKey: true` for encryption.
+Static configuration files read from shared paths have no such isolation. Every request selecting that
+configuration can read the same files. Keep private client information under `{Discussion_Directory}` or in
+the state document.
 
 -----
 
 ## Memory Condensation
+
+> **Experimental.** Condensation replaces older entries with a generated summary that can omit details.
+> Back up the memory file and any existing condensation tracker together before enabling it.
 
 Over long conversations, the Long-Term Memory File accumulates many individual chunks. Memory condensation
 is an optional feature that automatically consolidates older chunks into fewer, denser summaries to keep
@@ -416,18 +425,20 @@ Add the following fields to your `_DiscussionId-MemoryFile-Workflow-Settings.jso
 
 ## Maintenance: Regenerating Memories
 
-To regenerate all memories for a discussion, **delete the corresponding memory files** from your discussion directory:
+**Experimental manual reset.** Deleting memory files loses saved data. Stop Wilmer and make an
+independent backup first, including any state document and its backup. Check the active paths for
+the selected discussion and profile. Older unkeyed discussions may use flat files such as
+`<id>_memories.json` and `<id>_chat_summary.json` when the corresponding files below are absent.
 
-1. `<id>_memories.json` (Long-Term Memory)
-2. `<id>_chat_summary.json` (Rolling Summary)
-3. `vector_memory.db` (Searchable Vector Memory; older discussions may instead have a legacy
-   `<id>_vector_memory.db` under `Public/`)
+1. `memories.json` (Long-Term Memory)
+2. `chat_summary.json` (Rolling Summary)
+3. `vector_memory.db` (Searchable Vector Memory, subject to the legacy lookup described above)
 
 Supplying an `Authorization: Bearer <key>` header selects a hash-based discussion directory, for example
 `{discussionDirectory}/{api_key_hash}/{discussion_id}/`, even when encryption is disabled. Enabling
 `encryptUsingApiKey` additionally encrypts supported JSON files and built-in state documents in that directory.
 SQLite vector memory remains readable text and metadata. See the **Per-User Encryption** guide for details.
 
-**Important:** To prevent state conflicts, delete all memory files for a given discussion ID. When a workflow with a
-memory creator node is next run, the system will detect the missing files and regenerate them from the full chat
-history.
+**Important:** If you choose to reset, remove only the matching memory data for that discussion
+as a set. Supply the full history again. Generation depends on the workflow and its thresholds.
+It may take several turns and cannot reproduce hand edits or guarantee the original summaries.

@@ -1,14 +1,15 @@
-# middleware/llmapis/handlers/impl/claude_api_handler.py
+# Middleware/llmapis/handlers/impl/claude_api_handler.py
+"""Translate chat messages and tool exchanges for the Anthropic Messages API."""
+
 import base64
 import io
 import json
-import logging
 import re
 from typing import Dict, Optional, Any, List
 
 from Middleware.llmapis.handlers.base.base_chat_completions_handler import BaseChatCompletionsHandler
 from Middleware.llmapis.handlers.base.image_injection import inject_images_into_messages
-from Middleware.utilities.sensitive_logging_utils import sensitive_log
+from Middleware.models.generated_text import CappedText, provider_text
 
 from Middleware.utilities.sensitive_logging_utils import get_sensitive_logger
 
@@ -64,6 +65,21 @@ class ClaudeApiHandler(BaseChatCompletionsHandler):
     def __init__(self, base_url: str, api_key: str, gen_input: Dict[str, Any], model_name: str,
                  headers: Dict[str, str], stream: bool, api_type_config, endpoint_config,
                  max_tokens, dont_include_model: bool = False, suppress_retries: bool = False):
+        """Set up the Claude session and tracking for streamed call fragments.
+
+        Args:
+            base_url (str): Provider base URL.
+            api_key (str): Key for the provider's x-api-key header.
+            gen_input (Dict[str, Any]): Generation parameters.
+            model_name (str): Model identifier.
+            headers (Dict[str, str]): Replaced by Claude-specific headers.
+            stream (bool): Request streaming output.
+            api_type_config (dict): Provider payload field configuration.
+            endpoint_config (dict): Selected endpoint settings.
+            max_tokens (int): Generation limit.
+            dont_include_model (bool): Omit the model name when true.
+            suppress_retries (bool): Use a single transport attempt when true.
+        """
         super().__init__(
             base_url=base_url, api_key=api_key, gen_input=gen_input, model_name=model_name,
             headers={
@@ -123,7 +139,7 @@ class ClaudeApiHandler(BaseChatCompletionsHandler):
                 delta = chunk_data.get("delta", {})
                 delta_type = delta.get("type", "")
                 if delta_type == "text_delta":
-                    return {'token': delta.get("text", ""), 'finish_reason': None}
+                    return {'token': provider_text(delta.get("text")), 'finish_reason': None}
                 if delta_type == "input_json_delta":
                     return {
                         'token': '',
@@ -153,7 +169,7 @@ class ClaudeApiHandler(BaseChatCompletionsHandler):
             # AttributeError covers a data line whose JSON parses to a non-dict
             # (e.g. "data: 123"); every dict access above uses .get, so KeyError
             # cannot occur. Malformed chunks are skipped, not fatal.
-            logger.warning(f"Could not parse Claude stream data string: {data_str}")
+            logger.warning("Could not parse Claude stream data string.")
             return None
 
     @staticmethod
@@ -243,6 +259,11 @@ class ClaudeApiHandler(BaseChatCompletionsHandler):
         """
 
         def _previous_tool_result_turn():
+            """Find the preceding turn when another block can be merged into it.
+
+            Returns:
+                dict or None: The preceding user turn with tool results, if present.
+            """
             previous = converted[-1] if converted else None
             if (isinstance(previous, dict) and previous.get("role") == "user"
                     and isinstance(previous.get("content"), list)
@@ -372,6 +393,7 @@ class ClaudeApiHandler(BaseChatCompletionsHandler):
             prompt: The user prompt
             tools: Tool definitions in OpenAI format (converted to Claude format).
             tool_choice: Tool selection policy in OpenAI format (converted to Claude format).
+            structured_output_schema (Optional[Dict]): Accepted for compatibility and ignored.
 
         Returns:
             Dict: The properly formatted payload for Claude API
@@ -380,7 +402,7 @@ class ClaudeApiHandler(BaseChatCompletionsHandler):
         payload = super()._prepare_payload(conversation, system_prompt, prompt,
                                            tools=None, tool_choice=None)
 
-        # Claude API supported parameters (as of 2025)
+        # Parameters forwarded by this handler.
         # Ref: https://docs.anthropic.com/en/api/messages
         SUPPORTED_PARAMS = {
             'model', 'messages', 'max_tokens', 'system', 'temperature',
@@ -429,12 +451,8 @@ class ClaudeApiHandler(BaseChatCompletionsHandler):
         if non_system_messages and non_system_messages[-1].get('role') == 'assistant' \
                 and isinstance(non_system_messages[-1].get('content'), str):
             prefill_content = non_system_messages[-1].get('content', '')
-            sensitive_log(logger, logging.DEBUG, "Claude prefill detected: '%s...'", prefill_content[:100])
-            # Validate: prefill cannot end with trailing whitespace
             if prefill_content != prefill_content.rstrip():
-                sensitive_log(logger, logging.WARNING,
-                             "Claude prefill content ends with whitespace, which may cause API errors. "
-                             "Trimming whitespace from: '%s'", prefill_content)
+                logger.warning("Trimmed trailing whitespace from the Claude assistant prefill.")
                 non_system_messages[-1]['content'] = prefill_content.rstrip()
 
         # tool_choice "none" means the client forbids tool use. Claude has no "none"
@@ -474,10 +492,6 @@ class ClaudeApiHandler(BaseChatCompletionsHandler):
             # Claude recommends images before text for best results
             images_first=True,
             api_label="Claude",
-            missing_user_fallback_text=(
-                "[System note: There was an error processing the provided image(s). "
-                "Please respond based on prior text.]"
-            ),
         )
 
     @staticmethod
@@ -549,7 +563,7 @@ class ClaudeApiHandler(BaseChatCompletionsHandler):
                 }
             }
 
-        logger.warning(f"Skipping unrecognized image source for Claude: {content[:100]}...")
+        logger.warning("Skipping unrecognized image source for Claude.")
         return None
 
     def _parse_non_stream_response(self, response_json: Dict):
@@ -563,15 +577,16 @@ class ClaudeApiHandler(BaseChatCompletionsHandler):
         Returns:
             Union[str, Dict[str, Any]]: Plain text string for text-only responses,
             or a dict with 'content', 'tool_calls', and 'finish_reason' keys when
-            tool calls are present.
+            tool calls are present and the response did not reach its output limit.
+            At a limit, CappedText contains only valid text blocks and may be empty.
         """
         try:
             content_blocks = response_json.get('content')
-            if content_blocks is None:
-                raise KeyError("Missing 'content' key in response")
-
-            if not content_blocks:
-                return ""
+            stop_reason = response_json.get('stop_reason', 'tool_use')
+            if stop_reason in ('length', 'max_tokens'):
+                blocks = content_blocks if isinstance(content_blocks, list) else []
+                return CappedText("".join(provider_text(block.get("text")) for block in blocks
+                                          if isinstance(block, dict) and block.get("type") == "text"))
 
             text_parts = []
             tool_calls = []
@@ -590,7 +605,6 @@ class ClaudeApiHandler(BaseChatCompletionsHandler):
 
             content = ''.join(text_parts)
             if tool_calls:
-                stop_reason = response_json.get('stop_reason', 'tool_use')
                 finish = "tool_calls" if stop_reason == "tool_use" else stop_reason
                 return {
                     'content': content,
@@ -601,5 +615,5 @@ class ClaudeApiHandler(BaseChatCompletionsHandler):
         except (KeyError, TypeError, AttributeError):
             # AttributeError covers malformed content blocks that are not dicts
             # (e.g. a list of strings), which .get access would otherwise escape.
-            logger.error(f"Could not find content in Claude response: {response_json}")
+            logger.error("Could not find content in Claude response.")
             return ""

@@ -156,7 +156,7 @@ def test_article_by_prompt_methods_short_circuit_when_disabled(mock_get_user_con
     assert result == ["No additional information provided"]
 
 
-# --- 3. `get_full_wiki_article_by_prompt` (Deprecated) Tests --------------
+# --- 3. `get_full_wiki_article_by_prompt` Tests ---------------------------
 
 def test_get_full_wiki_article_by_prompt_success(mock_get_user_config, mock_requests_get):
     """Tests a successful call to the /articles endpoint."""

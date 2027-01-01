@@ -1,4 +1,4 @@
-## Quick Guide to Setting up Open-WebUI with WilmerAI *(Out of Date. Will Update Soon)*
+## Quick Guide to Setting up Open-WebUI with WilmerAI *(Outdated. These instructions may no longer match current versions.)*
 
 NOTE: Make sure that you already [set up Wilmer-Api](_Getting-Start_Wilmer-Api.md) in order to be able to connect to it.
 Choose

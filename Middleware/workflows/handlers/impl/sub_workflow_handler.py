@@ -1,15 +1,18 @@
-# /Middleware/workflows/handlers/impl/sub_workflow_handler.py
+# Middleware/workflows/handlers/impl/sub_workflow_handler.py
+"""Run authored child workflows and process conversation chunks."""
 
 import os
 import re
+from copy import copy
 from typing import Any, List, Dict, Optional
 
 from Middleware.utilities.file_utils import load_custom_file, resolve_file_path, save_custom_file
-from Middleware.utilities.hashing_utils import find_last_matching_hash_message, hash_single_message
+from Middleware.utilities.hashing_utils import find_last_matching_hash_message, hash_single_message, message_bookmarks
 from Middleware.utilities.streaming_utils import stream_static_content
 from Middleware.utilities.text_utils import messages_to_text_block
 from Middleware.workflows.handlers.base.base_workflow_node_handler import BaseHandler
-from Middleware.workflows.models.execution_context import ExecutionContext
+from Middleware.workflows.models.execution_context import ChunkProgress, ExecutionContext, active_chunk, defer_chunk_memory
+from Middleware.workflows.streaming.response_handler import StreamingResponseHandler
 
 # A node 'id' becomes part of a filename, so it is restricted to characters that
 # are safe in a path segment (no separators, no '..') to prevent traversal.
@@ -18,6 +21,18 @@ _CHUNK_PROCESSOR_ID_PATTERN = re.compile(r'^[A-Za-z0-9_.-]+$')
 from Middleware.utilities.sensitive_logging_utils import get_sensitive_logger
 
 logger = get_sensitive_logger(__name__)
+
+
+def _workflow_name(value: Any) -> Optional[str]:
+    """Check a child name without altering the authored filename.
+
+    Args:
+        value (Any): The configured target.
+
+    Returns:
+        Optional[str]: The original nonblank string, or None for a missing target.
+    """
+    return value if isinstance(value, str) and value.strip() else None
 
 
 class SubWorkflowHandler(BaseHandler):
@@ -116,9 +131,14 @@ class SubWorkflowHandler(BaseHandler):
 
         Returns:
             Any: The result returned by the executed sub-workflow.
+
+        Raises:
+            ValueError: The node has no usable workflowName.
         """
         logger.info("Custom Workflow initiated")
-        workflow_name = context.config.get("workflowName", "No_Workflow_Name_Supplied")
+        workflow_name = _workflow_name(context.config.get("workflowName"))
+        if workflow_name is None:
+            raise ValueError("CustomWorkflow requires a nonblank 'workflowName'.")
         workflow_user_folder_override = context.config.get("workflowUserFolderOverride")
 
         system_prompt, prompt, non_responder, allow_streaming = self._prepare_workflow_overrides(context)
@@ -144,7 +164,11 @@ class SubWorkflowHandler(BaseHandler):
             context (ExecutionContext): The current node's execution context.
 
         Returns:
-            Any: The result returned by the executed sub-workflow or the resolved default content.
+            Any: The child result or resolved fallback text. Streaming responders return
+                a generator of client-formatted chunks in either case.
+
+        Raises:
+            ValueError: No usable target or fallback content is configured for this route.
         """
         logger.info("Conditional Custom Workflow initiated")
 
@@ -153,33 +177,32 @@ class SubWorkflowHandler(BaseHandler):
                                                                        context) if conditional_key else ""
         key_value = raw_key_value.strip().lower()
 
-        workflow_map = {k.lower(): v for k, v in context.config.get("conditionalWorkflows", {}).items()}
+        routes = context.config.get("conditionalWorkflows") or {}
+        workflow_map = {k.lower(): _workflow_name(v) for k, v in routes.items()}
         workflow_name = workflow_map.get(key_value)
 
-        if not workflow_name:
-            # No direct match found. Check for default content before default workflow.
+        if workflow_name is None:
             default_content_template = context.config.get("UseDefaultContentInsteadOfWorkflow")
 
             if default_content_template is not None:
-                logger.info(
-                    f"No workflow match for conditionalKey='{raw_key_value}'. Using 'UseDefaultContentInsteadOfWorkflow'."
-                )
+                logger.info("Using 'UseDefaultContentInsteadOfWorkflow'.")
                 resolved_content = self.workflow_variable_service.apply_variables(
                     str(default_content_template), context
                 )
 
-                if context.stream:
-                    logger.debug("Returning default content as a stream.")
-                    return stream_static_content(resolved_content)
-                else:
-                    logger.debug("Returning default content as a single string.")
+                if not context.stream:
                     return resolved_content
 
-            # No default content provided, so fall back to the default workflow.
-            workflow_name = workflow_map.get("default", "No_Workflow_Name_Supplied")
-            logger.info(f"No direct match for '{raw_key_value}', falling back to default workflow: '{workflow_name}'")
-        else:
-            logger.info(f"Resolved conditionalKey='{raw_key_value}' => workflow_name='{workflow_name}'")
+                # The parent forwards sub-workflow streams directly to the client.
+                formatter = StreamingResponseHandler({}, context.config, request_id=context.request_id)
+                return formatter.process_stream(stream_static_content(resolved_content))
+
+            workflow_name = workflow_map.get("default")
+            if workflow_name is None:
+                raise ValueError(
+                    "ConditionalCustomWorkflow has no target. Set a nonblank matching or 'Default' name in "
+                    "'conditionalWorkflows' or specify 'UseDefaultContentInsteadOfWorkflow'."
+                )
 
         workflow_user_folder_override = context.config.get("workflowUserFolderOverride")
 
@@ -220,18 +243,18 @@ class SubWorkflowHandler(BaseHandler):
         File memory avoids this by walking the whole backlog in chunks on first contact; this
         node gives the same catch-up behavior to any sub-workflow.
 
-        A per-node cursor file, named by the required ``id``, stores the hashes of the last
-        chunk's messages. On each run the node reuses the memory system's hash matching to
-        find how many messages are new since that cursor, slices them into ``chunkSize``-message
-        groups, and runs ``workflowName`` for every *complete* group. There is no per-run cap, so a
-        long backlog is fully processed within this single turn before anything downstream (such
-        as a responder) runs. The freshest partial group (fewer than ``chunkSize`` messages) and
-        the ``lookbackMessages`` tail are left for a later turn; a live responder still sees those
-        directly.
+        The cursor stores a bookmark for the last message of each completed group. The node
+        matches those bookmarks against current history and runs ``workflowName`` on
+        complete groups in order. A failed memory update leaves its group pending
+        when a retry can avoid repeating independent actions. Partial groups and
+        the ``lookbackMessages`` tail also wait for a later turn.
 
         The chunk's text is passed to the sub-workflow as ``{agent1Input}``; any configured
         ``scoped_variables`` follow as ``{agent2Input}``, ``{agent3Input}``, and so on. Those
         variables may only reference outputs of nodes that ran earlier in the parent workflow.
+
+        Args:
+            context (ExecutionContext): Incoming history and chunk configuration.
 
         Config:
             id (str, required): Unique, path-safe identifier. Names the cursor file, so two of
@@ -268,8 +291,8 @@ class SubWorkflowHandler(BaseHandler):
                 f"ConversationChunkProcessor 'id' must contain only letters, digits, '.', '-', "
                 f"or '_'; got '{node_id}'.")
 
-        workflow_name = config.get("workflowName")
-        if not workflow_name:
+        workflow_name = _workflow_name(config.get("workflowName"))
+        if workflow_name is None:
             raise ValueError(f"ConversationChunkProcessor '{node_id}' must specify a 'workflowName'.")
 
         chunk_size = config.get("chunkSize", 10)
@@ -290,14 +313,12 @@ class SubWorkflowHandler(BaseHandler):
             return self._chunk_processor_return(context, node_id, 0)
 
         stored_hashes = self._load_chunk_cursor(cursor_path)
-        if stored_hashes:
-            # Reuse the memory system's hash matching: how many messages since the cursor.
-            num_new = find_last_matching_hash_message(
-                messages, [("", h) for h in stored_hashes], turns_to_skip_looking_back=lookback)
-            start_index = max(0, end_index - num_new) if num_new > 0 else end_index
-        else:
-            # No cursor yet -> cold start: everything up to the lookback tail.
-            start_index = 0
+        hashes = [hash_single_message(m) for m in messages]
+        bookmarks = message_bookmarks(messages, hashes, stored_hashes, group_size=chunk_size)
+        num_new = find_last_matching_hash_message(
+            messages, [("", h) for h in stored_hashes], turns_to_skip_looking_back=lookback,
+            bookmarks=bookmarks, group_size=chunk_size)
+        start_index = end_index - num_new
 
         new_messages = messages[start_index:end_index]
 
@@ -314,36 +335,41 @@ class SubWorkflowHandler(BaseHandler):
 
         base_scoped_inputs = self._prepare_scoped_inputs(context)
         cursor_hashes = list(stored_hashes)
+        earlier_hashes = {marker.partition(":")[0] for marker in stored_hashes}
+        earlier_hashes.update(hashes[:start_index])
         chunks_run = 0
         logger.info("ConversationChunkProcessor '%s': processing %d chunk(s) of %d message(s).",
                     node_id, len(complete_chunks), chunk_size)
         for chunk in complete_chunks:
             chunk_text = messages_to_text_block(chunk)
-            # The child processes THIS chunk, so it receives the chunk (a shallow copy, so the
-            # child's message cleanup cannot mutate the parent conversation) as its messages,
-            # never the whole conversation, which on a long backfill would blow every child up.
-            # The chunk text is also passed as {agent1Input} for prompts that reference it directly.
-            self.workflow_manager.run_custom_workflow(
-                workflow_name=workflow_name,
-                request_id=context.request_id,
-                discussion_id=context.discussion_id,
-                messages=[dict(m) for m in chunk],
-                non_responder=True,
-                is_streaming=False,
-                scoped_inputs=[chunk_text] + base_scoped_inputs,
-                api_key=context.api_key,
-            )
+            # Shallow copies isolate child edits while preserving the gateway's
+            # message type for matching existing memory bookmarks.
+            progress = ChunkProgress(group_number=len(cursor_hashes), earlier_hashes=earlier_hashes)
+            token = active_chunk.set(progress)
+            try:
+                self.workflow_manager.run_custom_workflow(
+                    workflow_name=workflow_name,
+                    request_id=context.request_id,
+                    discussion_id=context.discussion_id,
+                    messages=[copy(m) for m in chunk],
+                    non_responder=True,
+                    is_streaming=False,
+                    scoped_inputs=[chunk_text] + base_scoped_inputs,
+                    api_key=context.api_key,
+                )
+            finally:
+                active_chunk.reset(token)
+            if progress.pending:
+                defer_chunk_memory()
+                break
+            enclosing = active_chunk.get()
+            if enclosing is not None and not progress.retry_safe:
+                enclosing.retry_safe = False
             chunks_run += 1
-            # Advance the cursor after each chunk (so a mid-loop failure resumes rather than
-            # reprocesses). Store ONE hash per processed chunk (the last message of each chunk),
-            # appended to the hashes loaded at the start of the run: the cursor stays small (one
-            # hash per chunk, not per message) while still letting a regenerated or reformatted
-            # tail re-anchor on an earlier chunk boundary and resume from there. The hash MUST be
-            # taken from the chunk actually processed, never recomputed from absolute list
-            # indexes: the head of the conversation can shift between turns (client-side context
-            # trimming), and an index-grid recomputation would store boundaries that never ended a
-            # processed chunk, re-feeding up to chunkSize-1 messages to the child next turn.
-            cursor_hashes.append(hash_single_message(chunk[-1]))
+            # Count from the matched boundary, which can shift after a front trim.
+            end = start_index + chunks_run * chunk_size
+            earlier_hashes.update(hashes[end - chunk_size:end])
+            cursor_hashes.append(bookmarks[end - 1])
             self._save_chunk_cursor(cursor_path, cursor_hashes)
 
         return self._chunk_processor_return(context, node_id, chunks_run)
