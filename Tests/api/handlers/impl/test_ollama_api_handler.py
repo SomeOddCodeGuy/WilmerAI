@@ -39,12 +39,10 @@ def test_shared_mode_requires_advertised_workflow_model(client, mocker, path, pa
 
 
 def test_eventlet_path_runs_post_return_nodes_to_completion(app, mocker):
-    """Direct test of the Ollama Eventlet streaming path (ISS-035 + ISS-026).
+    """The Eventlet reader must finish post-response work after done:true.
 
-    Mirrors the OpenAI version: the generator sleeps between the done:true terminator and a
-    post-return chunk so the client-facing generator returns first. With the ISS-026 fix the
-    generator does not send stop_signal on natural completion, so the reader keeps draining and
-    the post-return node runs. Under the old behavior the post-return node would never execute.
+    The delay lets the client-facing generator finish first. Normal completion
+    must leave the reader running so it can process the remaining workflow nodes.
     """
     eventlet = pytest.importorskip("eventlet")
     from Middleware.api.handlers.base import base_streaming

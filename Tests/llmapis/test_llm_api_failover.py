@@ -285,7 +285,7 @@ class TestBackupPresetName:
 
 
 # ----------------------------------------------------------------------------
-# Failover egress guard (safe-by-default: block off-machine prompt egress)
+# Failover restrictions for backup hosts classified as public
 # ----------------------------------------------------------------------------
 
 class TestFailoverEgressGuard:
@@ -351,7 +351,7 @@ class TestFailoverEgressGuard:
             service._build_backup_service()
 
     def test_hostname_resolving_to_private_allowed_silently(self, mocker, base_mocks, caplog):
-        # A hostname that resolves only to a private address keeps the prompt on the LAN.
+        # A private address passes the backup host check without a warning.
         mocker.patch(
             "Middleware.llmapis.llm_api.socket.getaddrinfo",
             return_value=[(0, 0, 0, "", ("10.1.2.3", 0))],

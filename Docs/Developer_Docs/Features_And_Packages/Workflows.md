@@ -43,16 +43,17 @@ defined by a workflow.
       available to all nodes within the child workflow. Also sentinel-escaped for the same reason.
 - **`$StreamingResponseHandler$`:** A dedicated class that processes a raw data stream from an LLM. It applies content
   modifications, such as removing `<think>` tags or custom prefixes defined in the workflow or endpoint configuration,
-  and formats the output into a client-ready Server-Sent Event (SSE) stream. Tool call chunks bypass the text
-  processing pipeline entirely and are emitted directly as SSE output.
+  and formats OpenAI SSE or Ollama line-delimited JSON. Tool call chunks bypass the text processing pipeline.
 
 ### Architectural Flow
 
 1. **Initiation:** An external service, like the API gateway, calls a static method on `$WorkflowManager$` (e.g.,
    `run_custom_workflow`), providing the workflow name and initial conversation history.
 2. **Setup & Preparation:** The `$WorkflowManager$` is instantiated. It loads the specified workflow JSON file and
-   creates a central registry (`self.node_handlers`) that maps node `type` strings to instances of their corresponding *
-   *Node Handler** classes.
+   creates a registry (`self.node_handlers`) mapping node types to handlers. It keeps empty tool results
+   and image-only turns when removing blank messages. A blank discussion ID selects stateless processing.
+   It passes the node list to the processor in the order defined by the workflow. For a JSON object,
+   the manager reads the list from `nodes` and passes the object as the workflow configuration.
 3. **Delegation to Processor:** The Manager creates an instance of `$WorkflowProcessor$`, injecting all dependencies,
    the full workflow configuration, the handler registry, and the request data.
 4. **Execution Loop:** The `$WorkflowProcessor.execute()` method is called, which begins iterating through each node
@@ -72,11 +73,11 @@ defined by a workflow.
 8. **State Update:** The output returned by the handler is captured by the `$WorkflowProcessor$` and stored in its
    internal `agent_outputs` dictionary. This makes the result available as an **Agent Output** (e.g., `{agent1Output}`,
    `{agent2Output}`) to all subsequent nodes in the current workflow.
-9. **Response Generation:** The loop continues until a node marked as a "responder" is executed or the workflow ends.
-   The `$WorkflowProcessor$` then manages the final output:
-    - **Non-Streaming:** It returns the final string result directly after performing any required post-processing.
-    - **Streaming:** It delegates the raw data *generator* from the handler to the **`$StreamingResponseHandler$`**,
-      which processes the stream chunk-by-chunk and yields client-ready SSE events.
+9. **Response generation.** The first node marked `is_responder` (legacy alias `returnToUser`) supplies
+   the reply. The last node responds by default. Subsequent nodes still run.
+    - **Non-streaming.** The manager consumes the entire workflow before returning text or a tool response.
+    - **Streaming.** `StreamingResponseHandler` formats model chunks for the client. A streaming child
+      workflow can supply already formatted events.
 
 -----
 
@@ -157,7 +158,9 @@ This section details the responsibility of each key file in the `Middleware/work
     - `curl_command_handler.py`: Handles `"CurlCommand"` through the system curl binary with `shell=False`.
       JSON-list arguments receive variable substitution per element; the optional proxy becomes `-x <url>`.
       It returns stdout, stdout plus stderr, or a JSON envelope with returncode, using the same `onError`
-      semantics as WebFetch. Both curl nodes share bounded output collection and process cleanup.
+      semantics as WebFetch. Raised timeouts and nonzero exit errors omit arguments and captured
+      output. Explicit `onError: "return"` results can still include output. Both curl nodes share
+      bounded output collection and process cleanup.
     - `mcp_tool_call_handler.py`: Handles the `"MCPToolCall"` node type, which invokes a single tool on a named MCP
       server. The server registry lives under `Public/Configs/MCPServers/` and is loaded via
       `config_utils.load_mcp_server_config`. The actual transport handling (stdio / sse / streamable_http) is
@@ -165,10 +168,11 @@ This section details the responsibility of each key file in the `Middleware/work
       sync-to-async via `asyncio.run` (one fresh connection per call; no pooling in v1). `MCPClient.call_tool` rejects a
       `server_name` containing path separators or a `:` drive-letter prefix (path-traversal guard), and bounds the
       whole operation (transport connect, the `initialize` handshake, and the tool call) with
-      `asyncio.wait_for(timeout)` so a server that connects but never finishes the handshake cannot wedge the worker.
-      Note that `asyncio.run` drives its loop synchronously, so the call blocks the calling eventlet greenlet for up to
-      `timeout` seconds (pre-existing; the `wait_for` bound makes the worst case finite). Same `onError` semantics as
-      `WebFetch`.
+      `asyncio.wait_for(timeout)`. The synchronous bridge blocks the calling greenlet. Cancellation and
+      cleanup can take additional time. The node shares the `onError` options with `WebFetch`.
+      With `onError: "return"`, MCP call failures and curl timeouts (including `WebFetch` without a
+      response) reach later nodes as `WorkflowErrorText`. The processor suppresses direct replies
+      from these failures. Explicit substitutions in prompts or replies can still expose details.
     - `extension_node_helpers.py`: Shared helper module for the four extension-node handlers above (`WebFetch`,
       `WebPageFetch`, `CurlCommand`, `MCPToolCall`): config-field validation (`validate_timeout`, `validate_bool`,
       `validate_max_bytes`), `resolve_allowed_hosts` (resolves the optional `allowedHosts` allowlist with per-entry
@@ -200,10 +204,11 @@ using CRLF/LF boundaries and space/tab trimming, including folded values.
 
 Both curl nodes invoke list-form commands with `shell=False` and drain stdout and stderr concurrently. Stdout is
 counted while reading and the child is killed when `maxResponseBytes` is exceeded, including for unknown-length
-responses; stderr is also bounded. `process_utils.run_process_readers()` owns reader startup and process waiting. An incomplete wait kills
-and reaps the child before reader joins; partial startup is covered. Reap and each join have a one-second cleanup
-budget, separate from the request timeout. Pipes close on all paths, and cleanup errors preserve the original
-interruption. Descendant process trees and platform-specific termination require separate handling.
+responses; stderr is also bounded. `process_utils.run_process_readers()` owns reader startup and process waiting. On an incomplete
+wait or partial startup, it tries to kill the child and waits up to one more second for exit.
+If that wait times out, the console reports an unconfirmed exit without command arguments.
+The node's timeout policy still applies. Each reader join has a separate one-second budget.
+Cleanup attempts to close both pipes and preserves an original interruption. Descendant process trees and platform-specific termination require separate handling.
 
 #### `streaming/`
 
@@ -257,9 +262,11 @@ in a workflow.
 3. **Dispatch Gate:** `$LLMDispatchService.dispatch()$` reads `allowTools` from the node config. If `true`, it
    forwards `context.tools` and `context.tool_choice` to the LLM handler. If `false`, it passes `None` for both.
    Note that `allowTools` only governs the tool DEFINITIONS; how the conversation's tool HISTORY reaches the
-   backend depends on the node's delivery mode. Collection-mode nodes (no authored `prompt`) send the assistant
-   `tool_calls` turns and `role: "tool"` results as native messages. Authored-prompt nodes render them into the
-   single user message as text, which degrades multi-round tool calling; see `appendNativeToolExchange` below.
+   backend depends on the node's delivery mode. Chat nodes with an empty prompt use native messages.
+   In authored prompts, [XML history](Workflow_Variables.md#serialized-conversation) links calls to
+   result records in the text. Dispatch disables native appending in variables mode. A legacy
+   authored prompt can opt into the native trailing exchange described below.
+
 3b. **Tool Enforcement (structured output):** when `tool_choice` is a forced-function object or `"required"` AND
    the endpoint's ApiType declares a `structuredOutput` mechanism, `dispatch()` constrains the round instead of
    steering it: `build_tool_enforcement_schema()` (utilities/structured_output_utils.py) derives a JSON schema
@@ -269,13 +276,15 @@ in a workflow.
    (threaded through `LlmApiService.get_response_from_llm` -> handler `handle_*` -> `_prepare_payload`, where
    `LlmApiHandler._attach_structured_output()` writes it per the ApiType's declarative block: `field` names the
    payload key (dotted for nesting), `style` the wrapper, "openaiJsonSchema" or "raw"; new API types reusing an
-   existing style need JSON only). The constrained output is parsed by
-   `parse_constrained_tool_response()` (strict: known tool name, dict arguments) and converted to the standard
-   tool-call dict by `build_tool_calls_result()`; a failed parse redraws exactly once, then returns the raw text
-   with an error (fail-open backends exist: llama.cpp bad-grammar 200s, servers that ignore the field).
-   Streaming rounds are buffered and re-emitted as synthetic tool-call chunks (the client declared the round
-   machine-consumed by demanding a call). `tool_choice: "auto"` NEVER engages this path; Claude endpoints never
-   engage it either (no mechanism declared; Anthropic enforces natively). Executor:
+   existing style need JSON only). `parse_constrained_tool_response()` requires object arguments and
+   an allowed function name. A pinned function permits only that exact name. With `"required"`, the name
+   must appear in the supplied definitions. The same name check applies to each native call returned in
+   a buffered dictionary. `build_tool_calls_result()` converts valid JSON text into a call. Constrained
+   streams are buffered before conversion. Invalid proposals get one retry unless cancelled.
+   If the retry fails or offers no usable prose, dispatch can retain ordinary text from the
+   first attempt without its rejected call. A reported `length` or `max_tokens` finish on either
+   attempt returns the available text without a call or retry, even for valid-looking JSON.
+   `tool_choice: "auto"` bypasses this path, as do the stock Claude API types. See
    `LLMDispatchService._execute_constrained_tool_round()`. Tests: Tests/services/test_llm_dispatch_service.py
    (`TestToolEnforcementDispatch`), Tests/utilities/test_structured_output_utils.py,
    Tests/llmapis/test_structured_output_attachment.py.
@@ -286,8 +295,8 @@ in a workflow.
    (no conversion). Colliding with an engaged tool-enforcement round raises ValueError; completions-paradigm
    endpoints log a warning and ignore the property. Tests: `TestNodeStructuredOutputDispatch`,
    `TestLoadStructuredOutputSchema`.
-3a. **Native Trailing Exchange (`appendNativeToolExchange`, optional):** For authored-prompt nodes on
-   chat-completions backends, this node property makes `dispatch()` detect the conversation's trailing tool
+3a. **Native Trailing Exchange (`appendNativeToolExchange`, optional):** Variables mode skips this step.
+   For legacy authored prompts on chat backends, this property makes `dispatch()` detect the trailing tool
    exchange via `_extract_trailing_tool_exchange()` (the final assistant `tool_calls` turn plus its contiguous
    `role: "tool"` results, skipping trailing empty/"Assistant:" filler). When found, the exchange is (a) excluded
    from the messages the prompt variables render (context.messages is swapped to a trimmed copy around the
@@ -302,11 +311,8 @@ in a workflow.
    backend opts out endpoint-wide instead of every workflow dropping the flag; read in `dispatch()` from
    `llm_handler.llm.endpoint_file`, defaulting to true). Tests: `Tests/services/test_llm_dispatch_service.py`
    (`TestExtractTrailingToolExchange`, `TestAppendNativeToolExchangeDispatch`).
-   This history-delivery property is independent of `allowTools`. An authored-prompt internal planner may enable
-   `appendNativeToolExchange` while leaving `allowTools` disabled. That combination lets the planner evaluate the live
-   assistant call and matching tool result in their native roles without receiving the frontend's tool definitions or
-   giving the planner's output a frontend execution path. The responder still needs both properties when it must
-   continue the tool loop.
+   An internal summarizer can read native history with `appendNativeToolExchange` and `allowTools: false`.
+   Enable both properties on a legacy responder that needs native history and tool definitions.
 4. **LLM Handler:** `$LlmApiService.get_response_from_llm()$` includes the tool definitions in the payload sent to
    the backend. The internal canonical format is OpenAI's tool format; the Claude and Ollama handlers convert as
    needed (see the LLM APIs developer documentation).
@@ -314,18 +320,16 @@ in a workflow.
    For streaming, `$StreamingResponseHandler$` detects `tool_calls` in the chunk data and emits them directly as SSE
    output, bypassing the text processing pipeline (prefix stripping, think-block removal); text already buffered by
    that pipeline is flushed ahead of the tool call so ordering is preserved, and for Ollama front-ends the deltas
-   are accumulated and emitted as complete native calls (see the Remove Unwanted Text developer doc). For
+   are buffered until a successful finish. For Ollama, missing arguments and blank strings
+   become `{}`. Malformed nonblank JSON and non-object arguments cause the call to be omitted.
+   An OpenAI frontend can receive native deltas before the provider reports a limit, so the client
+   should check completion and validate the assembled arguments before acting. For
    non-streaming, the dispatch service returns a `Dict` with `content`, `tool_calls`, and `finish_reason` keys
    instead of a plain string; `$WorkflowProcessor$` runs the dict's text `content` through the same
    `post_process_llm_output` cleaning as a plain string response, leaving the `tool_calls` untouched.
-6. **Name Normalization (optional):** If the node config has `lowercaseToolCallFunctionNames` set to `true`, function
-   names in tool call responses are lowercased before being sent to the client. For streaming, this happens in
-   `$StreamingResponseHandler.process_stream()$` when it detects `tool_calls` in the chunk delta: the `function.name`
-   field is lowercased in place before building the SSE response JSON. For non-streaming, the lowercasing happens in
-   `$WorkflowProcessor.execute()$` after the handler returns a dict result with `tool_calls`, before the result is
-   yielded to the API layer. This is off by default to preserve the original casing for frontends that require it
-   (e.g., Claude Code). It is intended for local models (Gemma, Qwen, etc.) that produce capitalized names like `Glob`
-   instead of `glob`.
+6. **Name normalization.** `lowercaseToolCallFunctionNames` defaults to false. Enable it for clients
+   expecting lowercase function names. A forced function keeps its exact spelling for both streamed
+   and buffered responses.
 
 -----
 

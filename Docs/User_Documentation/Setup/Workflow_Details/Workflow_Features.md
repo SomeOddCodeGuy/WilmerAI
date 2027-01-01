@@ -46,9 +46,8 @@ receives as `{agent#Input}` variables.
 
 ## Conditional Logic and In-Workflow Routing
 
-Workflows are not limited to a rigid, linear sequence of steps. WilmerAI supports dynamic, non-linear execution paths
-through conditional logic. This allows a workflow to function as an intelligent agent that can make decisions and route
-a task to the most appropriate tool based on the current context.
+A workflow author can define branches and choose which child workflow runs for each condition.
+For example, a model can classify the request, and the workflow can route that category to a configured lookup.
 
 This is primarily accomplished using the **`ConditionalCustomWorkflow` node**, which acts as an "if/then" switch. It
 evaluates a variable (often the output of a previous step) and executes a specific child workflow based on that value.
@@ -75,12 +74,14 @@ The four components are:
 3. **Searchable Vector Memory**: A database containing structured memory objects (title, summary, entities), searched
    by full-text keyword matching (SQLite FTS5 with BM25 ranking) by default, with optional embedding-based semantic
    or hybrid search via the `searchMode` setting on `VectorMemorySearch`.
-4. **State Document**: A single, continuously updated markdown snapshot of what is currently true in the conversation
-   (a user profile, roleplay world state, etc.), maintained by the vector memory pipeline when `useStateDocument` is
-   enabled in the discussion's memory settings.
+4. **[State Document](Workflow_Nodes_Memories.md#the-state-document)**: A Markdown snapshot of decisions, milestones
+   and open questions. **Experimental** automatic updates with `useStateDocument` can overwrite hand edits.
+   Keep independent backups. If a merge fails, the document can lag behind the saved facts.
 
-Memory "writer" nodes like **`QualityMemory`** run in the background to create and update memories, while fast "reader"
-nodes like **`VectorMemorySearch`** or **`GetCurrentSummaryFromFile`** retrieve context to be used in a prompt.
+Memory nodes run in workflow order. Place **`QualityMemory`** before the responding node if the reply needs
+freshly written memories. To generate the reply first, mark the responding node with `"is_responder": true`
+and place **`QualityMemory`** after it. A non-streaming request still waits for the workflow to finish.
+Reader nodes such as **`VectorMemorySearch`** and **`GetCurrentSummaryFromFile`** retrieve context for prompts.
 
 * **Key Nodes**: `QualityMemory` (writer), `VectorMemorySearch` (reader), `GetCurrentSummaryFromFile` (reader),
   `RecentMemorySummarizerTool` (reader), `GetCurrentStateDocument` (reader)
@@ -96,7 +97,7 @@ To provide LLMs with temporal awareness, WilmerAI can automatically inject times
 When enabled on a `Standard` node, this system prepends a timestamp to each message's content before sending it to the
 LLM.
 
-The feature can be configured to use **absolute** timestamps (e.g., `(Saturday, 2025-09-20 16:30:05)`) or **relative**
+The feature can be configured to use **absolute** timestamps (e.g., `(Thursday, 2026-01-01 16:30:05)`) or **relative**
 ones (e.g., `[Sent 5 minutes ago]`). Additionally, the system provides the **`{time_context_summary}`** variable, which
 gives a high-level natural language summary of the conversation's timeline (e.g., "This conversation started 2 hours
 ago...").
@@ -152,11 +153,11 @@ Partial workflow example: supply any omitted `endpointName` and `preset` fields 
 
 **Approach 2: ImageProcessor Node (Text Description)**
 
-The **`ImageProcessor` node** takes any images from the user's latest turn, sends them to a configured vision-capable
-LLM, and generates a detailed text description. The aggregated text description is then made available as the node's
-output (`{agent#Output}`). This allows a subsequent, text-only `Standard` node to use the description as context,
-making image content available to the rest of the workflow as text. Its endpoint must not set
-`backendSupportsImages: false`; that override strips the image before the backend call.
+By default, [`ImageProcessor`](Nodes/Image_Processor.md) processes every image in the supplied conversation,
+including earlier turns and tool results. With a nonempty prompt, the configured vision endpoint can receive each
+image in a separate call on every request. With [caching](Nodes/Image_Processor.md#vision-response-caching)
+active, `visionScanMessageLimit` restricts new calls to recent messages. Text-only nodes can use the combined
+descriptions via `{agent#Output}`. Setting `backendSupportsImages: false` strips images before the backend call.
 
 * **Key Nodes**: `Standard` (with `acceptImages`), `ImageProcessor`
 * **Detailed Documentation**: `A Comprehensive Guide to WilmerAI Workflow Nodes`
@@ -169,8 +170,8 @@ For common data processing and file system tasks, WilmerAI includes several util
 to read and write local files and perform basic data manipulation without needing an LLM call or an external Python
 script.
 
-* **File I/O**: The **`GetCustomFile`** node reads the contents of a text file, while the **`SaveCustomFile`** node
-  writes string content to a file. Both nodes support variable substitution in their `filepath` fields. Use
+* **File I/O**: The **`GetCustomFile`** node reads the contents of a text file, while the experimental [`SaveCustomFile`](Nodes/SaveCustomFile.md)
+  writes plaintext and overwrites by default. Back up the target first. Both nodes support variable substitution in their `filepath` fields. Use
   `{Discussion_Directory}` for per-discussion state so custom files follow built-in memory's optional API-key scope,
   and `{YYYY_MM_DD}` for date-based names.
 * **Data Processing**: The **`StringConcatenator`** node joins a list of strings with a specified delimiter, and the
@@ -208,7 +209,11 @@ WilmerAI can pass through tool (function calling) definitions from a frontend ap
 
 When a frontend sends a request that includes tool definitions (the `tools` field in an OpenAI-compatible request), WilmerAI stores those definitions on the execution context. If a `Standard` node has `allowTools` set to `true`, the tool definitions are forwarded to the backend LLM along with the rest of the request. If the LLM responds with tool calls instead of regular text content, WilmerAI passes those tool calls back to the frontend in the correct format.
 
-This works for both streaming and non-streaming modes. In streaming mode, tool call data is accumulated across chunks and emitted in the final response. In non-streaming mode, tool calls are returned directly in the response body.
+OpenAI chat streams can forward fragments before the final status. Discard these fragments if
+generation reaches the output limit. Ollama chat streams combine fragments and send completed calls
+in the final chunk. Both Ollama chat streams and non-streaming replies withhold buffered calls
+when the provider reports an output limit.
+Wilmer omits Ollama calls with malformed argument JSON and keeps any reply text.
 
 ### Supported Backend Types
 
@@ -223,16 +228,13 @@ WilmerAI in OpenAI's format internally; Claude and Ollama backends have their na
 out and back. Frontends connected through WilmerAI's Ollama-compatible endpoints (`/api/chat`) receive tool calls in
 Ollama's native shape (complete calls with `arguments` as a JSON object), regardless of which backend produced them.
 
-**Multi-turn tool loops depend on how the node delivers the conversation.** When the frontend replays a conversation
-containing earlier tool calls and their results, those turns reach the backend as native tool messages (for Claude,
-as native `tool_use`/`tool_result` content blocks) ONLY when the node sends the conversation as a message collection,
-that is, when the node has no authored `prompt` and uses `lastMessagesToSendInsteadOfPrompt`. A node with an
-authored `prompt` sends the backend a single user message; the conversation, including any tool history, is rendered
-into that message as text. Single-shot tool calls still work through such nodes (the tool definitions are forwarded
-natively either way), but on the round after a tool result, many models respond with text that imitates a tool call
-instead of making a real one, because the history they see is text. Use `appendNativeToolExchange` (below) to fix
-this on authored-prompt nodes. Completions-paradigm backends (`/v1/completions`-style, Ollama generate) cannot carry
-tool definitions at all; `allowTools` is silently ignored there.
+**Tool history depends on the delivery mode.** Direct Model sends chat turns as messages.
+The General and Task examples link tool calls to their results in the
+[authored XML prompt](Workflow_Variables.md#conversation-xml-and-tool-results).
+For models that need native tool turns, a legacy authored prompt can instead use
+`appendNativeToolExchange` on a compatible chat endpoint. In variables mode Wilmer skips that
+native append to avoid duplicating results. Completions backends can receive tool history as
+text but cannot receive native tool definitions.
 
 ### Configuration
 
@@ -256,17 +258,18 @@ Partial workflow example: supply any omitted `endpointName` and `preset` fields 
 
 Only enable `allowTools` on nodes where tool calling makes sense. In practice, this means the final responding node: the node whose output is sent back to the user. Enabling it on non-responding nodes (internal "thinking" steps, summarizers, categorizers, etc.) is not useful, because those nodes are not communicating with the frontend and tool call responses would have nowhere to go.
 
-If a workflow has multiple `Standard` nodes, only the responding node should have `allowTools` set to `true`. If no tools are present in the frontend request, the flag has no effect and the node behaves normally.
+Enable `allowTools` only on the responding `Standard` node. On the OpenAI chat route,
+`tool_choice: "none"` tells Wilmer to discard proposals from that node even when the request
+omits `tools`. The Ollama chat route ignores `tool_choice`.
 
 ### Delivering the Live Tool Exchange Natively: `appendNativeToolExchange`
 
-Authored-prompt nodes (nodes with a `prompt` field) render the conversation into a single user message as text. In a
-multi-round tool flow this is the round that breaks: the frontend has just executed a tool call and replayed the
-conversation with the assistant `tool_calls` turn and its `role: "tool"` result appended, expecting the model to
-continue. But the model sees that exchange as a text transcript and tends to answer in text, producing
-pseudo-tool-call JSON in its reply instead of a real call.
+In legacy mode, a node with a nonempty `prompt` can render tool calls and results as part of a text
+transcript. Some models then write JSON in their reply when the frontend expects a structured tool call.
+For a compatible chat backend, you can send the latest exchange using its original message roles.
+Variables mode keeps the exchange in the XML history and ignores `appendNativeToolExchange`.
 
-Setting `appendNativeToolExchange: true` on such a node changes how that trailing exchange is delivered. The final
+Setting `appendNativeToolExchange: true` on a legacy node changes how that trailing exchange is delivered. The final
 assistant `tool_calls` turn and its contiguous `role: "tool"` result(s) are removed from the text the prompt
 variables render, and are instead appended to the outgoing request as native messages after the authored prompt:
 
@@ -298,7 +301,7 @@ Partial workflow example: supply any omitted `endpointName` and `preset` fields 
 
 Behavior details:
 
-- The flag only engages on authored-prompt nodes bound to chat-completions-paradigm backends. It is inert on
+- The flag only engages for legacy history on authored-prompt nodes bound to chat backends. It is inert on
   collection-mode nodes (they already send native tool history) and on completions-paradigm backends (which cannot
   carry structured turns).
 - Only the TRAILING exchange is delivered natively: the call the frontend just executed. Earlier, completed tool
@@ -312,7 +315,7 @@ Behavior details:
 - The history-delivery behavior is independent of `allowTools`. An authored-prompt internal planner may enable
   `appendNativeToolExchange` while leaving `allowTools` disabled. This lets the planner inspect the live assistant
   call and matching result in their native roles without receiving tool definitions or giving the planner's output a
-  frontend execution path. The responding node still needs both properties when it must continue the tool loop.
+  frontend execution path. Enable both properties on a legacy responder that needs native history and tool definitions.
 - **Old-model escape hatch:** a backend whose chat template cannot render tool turns (older models,
   strict-alternation templates without tool support) can opt out endpoint-wide with
   `"backendSupportsToolTurns": false` in its endpoint config; the node then falls back to the text-transcript
@@ -322,7 +325,7 @@ Behavior details:
 
 ### Lowercasing Tool Call Function Names
 
-Some local models (Gemma, Qwen, and others) produce tool call function names with capitalized first letters (e.g., `Glob` instead of `glob`, `Grep` instead of `grep`). This breaks agentic frontends that expect exact lowercase matches against their tool definitions. Setting `lowercaseToolCallFunctionNames` to `true` on the responding node causes WilmerAI to lowercase all tool call function names before relaying them to the frontend. This works for both streaming and non-streaming responses.
+Some local models (Gemma, Qwen, and others) produce tool call function names with capitalized first letters (e.g., `Glob` instead of `glob`, `Grep` instead of `grep`). This breaks frontends that expect exact lowercase matches against their tool definitions. Setting `lowercaseToolCallFunctionNames` to `true` on the responding node causes WilmerAI to lowercase tool names before relaying them to the frontend. A function explicitly selected by the client with `tool_choice` keeps its original casing. This works for both streaming and non-streaming responses.
 
 This is off by default because some frontends (e.g., Claude Code) expect the original casing. Only enable it when proxying local models that produce incorrectly cased tool names.
 
@@ -341,17 +344,12 @@ Partial workflow example: supply any omitted `endpointName` and `preset` fields 
 }
 ```
 
-### Keeping an Agentic Frontend's Loop Alive with `injectLivenessToolCall`
+### Tool history in older conversations
 
-Agentic frontends end their autonomous loop the moment a response arrives with no tool call in it. For most responder nodes that is the correct contract: when the model finishes the task and answers in plain text, the loop should stop. But some responder nodes produce plain text on turns where the task is not finished, for example a status or report turn whose whole output is a written assessment while the surrounding workflow still has work to dispatch. If such a node's text-only response reaches the frontend unmodified, the frontend stops and the task stalls waiting on a human.
-
-Setting `"injectLivenessToolCall": true` on a responder node marks its turns as always mid-task. When that node's streamed response ends with no tool call of its own, WilmerAI appends the user-configured `livenessToolCall` (see the User config documentation), a harmless no-op valid for the frontend, and closes the response with `finish_reason: tool_calls`, so the frontend executes the no-op and calls back, and the task continues unattended.
-
-The property defaults to `false`. It requires the `livenessToolCall` user setting to be configured (without it, nothing is injected), and only applies to streamed responses in formats that carry tool calls (OpenAI chat completions and Ollama chat). A response that already contains a real tool call is never modified. Do not set this on a node that can legitimately deliver a task's final answer; the frontend would never stop looping on its own.
-
-### Ingestion Cleanup with `livenessToolCall`
-
-When the `livenessToolCall` user setting is configured (see the User config documentation), WilmerAI also cleans up incoming conversations before any workflow sees them: runs of 3 or more consecutive identical tool-call exchanges (same call, same arguments, same result) are collapsed to a single exchange with a note appended to the kept result stating how many times the call was repeated, and liveness machinery turns buried in the history are stripped out. Users without `livenessToolCall` are unaffected; their conversations are never rewritten.
+The optional [`livenessToolCall` setting](../Configuration_Files/User.md#livenesstoolcall) applies only
+to incoming history. Wilmer keeps a matching exchange as feedback when it ends the conversation
+and filters older matches. It also groups three or more consecutive matching tool calls and results into one pair
+with a count. Without this setting, both filters are off.
 
 ### Related: Tool Call Visibility in Conversation Variables
 
@@ -414,17 +412,18 @@ Three important caveats apply on every backend:
 ### Automatic Tool Enforcement (forced and required `tool_choice`)
 
 When a frontend request demands a tool call (`tool_choice` is a forced-function object or the string
-`"required"`) and the responding node's endpoint declares a mechanism, WilmerAI enforces the demand instead of
-relying on the model's cooperation:
+`"required"`) and the responding node's endpoint declares a mechanism, WilmerAI requests constrained output.
 
 1. A schema is built from the tool definitions (the pinned tool's parameter schema, or an `anyOf` across all tools
    for `"required"`).
 2. Native `tools`/`tool_choice` are dropped from the backend payload (combining them with an explicit schema is
    unsupported on llama.cpp and Ollama), and the tool definitions are injected as text instead.
-3. The constrained JSON output is converted back into a standard `tool_calls` response
-   (`finish_reason: "tool_calls"`).
-4. Because enforcement cannot be assumed, the output is parse-checked; a failed parse triggers exactly one redraw,
-   after which the raw text is returned with an error logged.
+3. WilmerAI checks the proposed function name, including when a backend returns a native call in this mode.
+   A pin permits only the named function. With `"required"`, the name must match an advertised function.
+   WilmerAI converts accepted JSON proposals into a standard `tool_calls` response.
+4. An invalid proposal can trigger one retry. If that fails, WilmerAI returns any text and logs an error.
+   A reported output limit on either attempt ends the round with any available text and no tool call.
+   The frontend decides whether to execute a proposal and should check the arguments first.
 
 Rounds with `tool_choice: "auto"` (the normal agentic case, where the model decides) are never touched: tools pass
 through natively exactly as before. Streaming rounds under a demanded call are buffered; the client declared the
@@ -559,8 +558,8 @@ normalization and is a no-op if the message window already contains at least one
 
 ## Debugging and Performance Monitoring
 
-WilmerAI provides built-in logging to help debug workflows and monitor performance. At the end of each workflow
-execution, an INFO-level summary is logged showing every node that executed, including timing information.
+At the end of a workflow, Wilmer logs a node timing summary at `INFO`. The default log level in
+`server.py` is `ERROR`, so the summary is hidden unless you enable `INFO` or `DEBUG` logging.
 
 **Example Output:**
 ```
@@ -581,5 +580,4 @@ Node 3: CustomWorkflow || 'Route to Helper -> HelperWorkflow' || N/A || N/A || 4
 For `CustomWorkflow` and `ConditionalCustomWorkflow` nodes, the summary also shows the target workflow name(s) to help
 trace execution through nested workflows.
 
-* **Log Level**: INFO (visible in standard logging output)
 * **Use Cases**: Identifying slow nodes, debugging workflow execution order, performance optimization

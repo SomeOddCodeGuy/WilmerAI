@@ -734,6 +734,15 @@ def test_add_memory_index_topics_without_topics_is_harmless(memory_db_path):
     assert fts_row["key_phrases"] == "only phrase"
 
 
+def test_invalid_metadata_log_omits_generated_text(mocker, caplog):
+    connection = mocker.patch("Middleware.utilities.vector_db_utils.get_db_connection").return_value
+    assert add_memory_to_vector_db(TEST_DISCUSSION_ID, "example", '{"title": "private title",}') is None
+    assert "Failed to parse metadata JSON" in caplog.text
+    assert "private title" not in caplog.text
+    connection.cursor.assert_not_called()
+    connection.close.assert_called_once()
+
+
 def test_add_memory_with_invalid_json_fails_fast_no_writes(memory_db_path, mocker):
     """
     Tests that invalid metadata JSON fails fast: the JSON is parsed before any
@@ -1288,8 +1297,7 @@ def test_embeddings_roundtrip(memory_db_path):
 def test_embeddings_models_coexist_and_replace_within_model(memory_db_path):
     """
     Tests the (memory_id, model) primary key semantics: same-model re-embeds
-    replace the row, while other models' vectors are untouched. This is the
-    guarantee that switching embedding models never destroys previous work.
+    replace the row and leave the other model's vector unchanged.
     """
     add_embeddings_to_db(TEST_DISCUSSION_ID, [(1, _blob([1.0, 0.0]))], "model-a")
     add_embeddings_to_db(TEST_DISCUSSION_ID, [(1, _blob([0.5, 0.5]))], "model-b")
@@ -1336,9 +1344,8 @@ def test_get_memories_by_ids_empty_input(memory_db_path):
 
 
 # --- Embedding-store error paths ---
-# The embedding tier is best-effort by design: every failure must degrade to an
-# empty result / zero count rather than raising into the workflow, and
-# connections must be closed (or rolled back) on the way out.
+# These database errors should yield an empty result or zero count so the
+# workflow can continue without the optional embeddings.
 
 def test_add_embeddings_connection_error(mocker):
     """A failed connection returns 0 rows written and logs the failure."""

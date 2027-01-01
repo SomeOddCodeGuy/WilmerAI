@@ -238,10 +238,7 @@ class TestEndpointModeNonStreaming:
         sem.release()
 
     def test_gate_timeout_closes_handler_session(self, plain_endpoint, gate_env):
-        """A gate-acquire TimeoutError must still close() the handler so its
-        requests.Session (and its pooled keep-alive sockets) is not leaked
-        (PASS2-003). The acquire sits outside the inner try, so before the fix the
-        inner finally that calls close() never ran on this path."""
+        """A timeout before dispatch must still release the handler's pooled connections."""
         gate_env.set("endpoint", limit=1, timeout=0.1)
         sem = gate_env.semaphore
         sem.acquire()  # exhaust; caller will time out

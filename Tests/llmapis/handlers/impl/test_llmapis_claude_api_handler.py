@@ -240,7 +240,7 @@ class TestPreparePayload:
         assert any("Removing unsupported Claude API parameters" in call and "repeat_penalty" in call
                    for call in warning_calls)
 
-    def test_prefill_trailing_whitespace_stripped(self, claude_handler):
+    def test_prefill_trailing_whitespace_stripped(self, claude_handler, caplog):
         """
         Tests that a trailing assistant (prefill) message ending in whitespace has
         the whitespace stripped, since Claude rejects prefill with trailing whitespace.
@@ -255,6 +255,8 @@ class TestPreparePayload:
             {"role": "user", "content": "Give me JSON"},
             {"role": "assistant", "content": "Here is the JSON:"}
         ]
+        assert "assistant prefill" in caplog.text
+        assert "Here is the JSON" not in caplog.text
 
     def test_prefill_non_empty_trailing_assistant_preserved(self, claude_handler):
         """
@@ -326,7 +328,8 @@ class TestParseNonStreamResponse:
 
         assert result == ""
         mock_logger_error.assert_called_once()
-        assert f"Could not find content in Claude response: {response_json}" in mock_logger_error.call_args[0][0]
+        assert "Could not find content in Claude response" in mock_logger_error.call_args[0][0]
+        assert str(response_json) not in str(mock_logger_error.call_args.args)
 
     def test_non_dict_content_blocks_return_empty(self, claude_handler, mocker):
         """

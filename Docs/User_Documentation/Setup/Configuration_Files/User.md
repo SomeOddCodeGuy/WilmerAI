@@ -74,7 +74,7 @@ Each User JSON file contains a single object with the following key-value pairs.
   maps prompt categories (e.g., "Coding", "General Chat") to specific workflows.
 * **Data Type**: `string`
 * **Required**: Only in router mode
-* **Example**: `"assistantSingleModelCategoriesConfig"`
+* **Example**: `"topicCategoriesConfig"`
 
 -----
 
@@ -162,9 +162,11 @@ Each User JSON file contains a single object with the following key-value pairs.
 * **Example**: `"D:\\WilmerAI\\Discussions"`
 * **Resolution order**: CLI `--DiscussionDirectory` > this config setting > `{PublicDirectory}/DiscussionIds/` (or
   `{project_root}/Public/DiscussionIds/` when `--PublicDirectory` is not set).
-* **Backwards compatibility**: If a discussion folder already exists at the pre-refactor location
-  (`{project_root}/Public/DiscussionIds/{discussion_id}/`), that folder continues to be used for reads and writes; no
-  automatic migration happens.
+* **Backwards compatibility**: If the selected discussion folder is absent and a folder for this
+  discussion already exists under `{project_root}/Public/DiscussionIds/`, Wilmer continues to use
+  that existing folder. It does not migrate files automatically.
+* **Unavailable folder**: If Wilmer cannot create a new folder in the selected location, it logs
+  an error and keeps that path. Writes can fail until the path is available and writable.
 
 -----
 
@@ -305,29 +307,17 @@ Each User JSON file contains a single object with the following key-value pairs.
 
 ##### `livenessToolCall`
 
-* **Description**: A harmless tool call that Wilmer injects into a streamed response when the responding workflow
-  node has opted in and the response would otherwise end with no tool call in it. Some agentic frontends end their
-  autonomous loop the moment a response arrives without a tool call;
-  if a workflow-driven task still has work left, that ends the run and leaves it waiting on a human. With this
-  configured, Wilmer appends the given tool call and closes the response with `finish_reason: tool_calls`, so the
-  frontend executes the no-op, calls back, and the task keeps moving unattended. The tool named here must be valid
-  for the frontend in use (for example `bash` in pi). Injection only happens for responder nodes that set
-  `"injectLivenessToolCall": true` in their node config: nodes whose turn is always mid-task, such as a status or
-  report turn that produces plain text while the task continues. Responders without the property keep the default
-  contract: a text-only response ends the frontend's loop, which is how a finished task is meant to stop. Only
-  applies to streamed responses in the OpenAI chat completions and Ollama chat formats, which are the formats that
-  carry tool calls.
-
-  Injected turns are one-shot: the model sees the injection exactly once, on the request immediately after it
-  fires, where it appears at the end of the conversation as feedback that the previous reply lacked a tool call.
-  Wilmer strips it out of every later request before any workflow sees it, so the model cannot pick it up as a
-  pattern to repeat. The strip keys on the `[Wilmer]` marker in the call's arguments (which also catches any
-  model-produced copies of the injection), so the configured `arguments` should always include the `[Wilmer]`
-  marker, and the string should be kept short; it only ever appears once per firing in the frontend's transcript.
+* **Description**: Identifies legacy tool exchanges in incoming history. If your conversations contain
+  these exchanges, keep the existing tool name and arguments. Wilmer keeps the latest exchange when it
+  ends the conversation, filters older matches and groups repeated tool results before routing.
 * **Data Type**: `object` with a required `toolName` (string) and optional `arguments` (object)
 * **Required**: No
-* **Default**: none (no injection)
-* **Example**: `{ "toolName": "bash", "arguments": { "command": "echo '[Wilmer] No tool call in the last reply; auto-continuing.'" } }`
+* **Default**: none (both history filters are off)
+
+> **Upgrade note:** Wilmer retired the experimental `injectLivenessToolCall` option because it could
+> prompt a frontend to continue after the model had stopped, even on an empty reply. Older workflows
+> can leave the option in place. It has no effect. Wilmer still forwards model tool calls to the
+> frontend, which decides whether to send another request.
 
 -----
 
@@ -381,7 +371,8 @@ Each User JSON file contains a single object with the following key-value pairs.
   command-line flag instead to enable file logging for the server. When file logging is active in multi-user
   mode, each user's log output is automatically written to a separate file under a per-user subdirectory
   (e.g., `logs/alice/wilmerai.log`, `logs/bob/wilmerai.log`). System and startup logs go to
-  `logs/wilmerai.log`.
+  `logs/wilmerai.log`. The default logging level in `server.py` is `ERROR`. Enabling file logging
+  changes the destination without lowering that threshold.
 * **Data Type**: `boolean`
 * **Required**: No
 * **Example**: `true`
@@ -404,7 +395,7 @@ Each User JSON file contains a single object with the following key-value pairs.
 
 ##### `encryptUsingApiKey`
 
-> **Warning: loss of the API key permanently loses access to encrypted data.** WilmerAI has no key reset or recovery
+> **Experimental. Warning: loss of the API key permanently loses access to encrypted data.** WilmerAI has no key reset or recovery
 > mechanism. Encrypted backups also require the key. Save the exact key securely and back up existing files before
 > enabling this setting. Keep the original workflow-selection name, which also participates in key derivation.
 
@@ -426,7 +417,9 @@ Each User JSON file contains a single object with the following key-value pairs.
 
 ##### `redactLogOutput`
 
-* **Description**: If `true`, log messages that could contain user conversation content are automatically redacted for all requests, regardless of whether encryption is enabled or an API key is present. This can be used standalone to protect log files even without encryption enabled. When encryption is active for a request, redaction also activates automatically even if this setting is `false`.
+* **Description**: If `true`, enables redaction for built-in request logs even without an API key. Encryption
+  also activates request redaction when a key is present. Independent loggers and custom scripts that bypass
+  the sensitive logging helpers are outside this setting.
 * **Data Type**: `boolean`
 * **Required**: No
 * **Default**: `false`
@@ -490,7 +483,7 @@ Annotated JSON example. Remove comments before saving it as a configuration file
   // The workflow to use in custom workflow mode.
   "customWorkflow": "CodingWorkflow-LargeModel-Centric",
   // The routing configuration file used when shared workflows and custom override are both false.
-  "routingConfig": "assistantSingleModelCategoriesConfig",
+  "routingConfig": "topicCategoriesConfig",
   // The workflow that categorizes incoming prompts.
   "categorizationWorkflow": "CustomCategorizationWorkflow",
   // Max attempts for categorization before falling back to the default workflow (default: 1).
@@ -541,7 +534,7 @@ Annotated JSON example. Remove comments before saving it as a configuration file
   "sharedWorkflowsSubDirectoryOverride": "_shared",
   // If true, encrypts discussion files using the API key from the Authorization header.
   "encryptUsingApiKey": false,
-  // If true, redacts user content from log output for all requests (not just encrypted ones).
+  // If true, enables built-in request log redaction even without encryption.
   "redactLogOutput": false,
   // If true, intercepts OpenWebUI tool-selection requests with an empty response (default: false).
   "interceptOpenWebUIToolRequests": false,

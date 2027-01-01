@@ -2,7 +2,7 @@
   "modelNameForDisplayOnly": "Fast",
   "endpoint": "http://127.0.0.1:5001",
   "apiTypeConfigFileName": "LlamaCppServer",
-  "maxContextTokenSize": 32786,
+  "maxContextTokenSize": 65536,
   "modelNameToSendToAPI": "",
   "promptTemplate": "llama3",
   "addGenerationPrompt": true,

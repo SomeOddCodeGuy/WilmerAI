@@ -1,4 +1,5 @@
 # Middleware/services/response_builder_service.py
+"""Build OpenAI and Ollama responses and stream chunks for workflow results."""
 
 import hashlib
 import json
@@ -9,11 +10,24 @@ from datetime import datetime, timezone
 from typing import Dict, Any, Optional, List
 
 from Middleware.common import instance_global_variables
+from Middleware.models.generated_text import CappedText, FilteredText
 from Middleware.utilities import config_utils
 
 from Middleware.utilities.sensitive_logging_utils import get_sensitive_logger
 
 logger = get_sensitive_logger(__name__)
+
+
+def _text_finish_reason(full_text: str) -> str:
+    """Report provider limits even when a withheld tool call left no text.
+
+    Args:
+        full_text (str): Buffered workflow output.
+
+    Returns:
+        str: "length" for capped output, otherwise "stop".
+    """
+    return "length" if isinstance(full_text, CappedText) else "stop"
 
 
 def _utc_now_iso() -> str:
@@ -147,7 +161,7 @@ class ResponseBuilderService:
                     "text": full_text,
                     "index": 0,
                     "logprobs": None,
-                    "finish_reason": "stop"
+                    "finish_reason": _text_finish_reason(full_text)
                 }
             ],
             "usage": {}
@@ -159,18 +173,21 @@ class ResponseBuilderService:
 
         Args:
             full_text (str): The complete generated text from the LLM.
-            tool_calls: Optional list of tool call objects to include in the message.
+            tool_calls (Optional[list]): Proposed calls for an uncapped, unfiltered response.
 
         Returns:
-            Dict[str, Any]: The complete, non-streaming chat response object.
+            Dict[str, Any]: The chat response. An unsolicited call without reply text
+            under tool_choice "none" yields content_filter after local filtering.
         """
         current_time = int(time.time())
         message = {
             "role": "assistant",
             "content": full_text,
         }
-        finish_reason = "stop"
-        if tool_calls is not None:
+        finish_reason = _text_finish_reason(full_text)
+        if isinstance(full_text, FilteredText):
+            finish_reason = "content_filter"
+        elif finish_reason != "length" and tool_calls is not None:
             message["tool_calls"] = tool_calls
             finish_reason = "tool_calls"
             if not full_text:
@@ -330,20 +347,21 @@ class ResponseBuilderService:
         Returns:
             Dict[str, Any]: The complete, non-streaming response object.
         """
+        finish_reason = _text_finish_reason(full_text)
         response = {
             "id": f"gen-{int(time.time())}",
             "object": "text_completion",
             "created": int(time.time()),
             "model": model,
             "response": full_text,
-            "done_reason": "stop",
+            "done_reason": finish_reason,
             "done": True,
             "choices": [
                 {
                     "text": full_text,
                     "index": 0,
                     "logprobs": None,
-                    "finish_reason": "stop"
+                    "finish_reason": finish_reason
                 }
             ],
             "usage": {}
@@ -353,7 +371,7 @@ class ResponseBuilderService:
         return response
 
     @staticmethod
-    def _convert_tool_calls_to_ollama_format(tool_calls: Optional[List[Dict[str, Any]]]) -> Optional[List[Dict[str, Any]]]:
+    def convert_tool_calls_to_ollama_format(tool_calls: Optional[List[Dict[str, Any]]]) -> Optional[List[Dict[str, Any]]]:
         """
         Converts tool calls to Ollama's native wire shape.
 
@@ -361,8 +379,8 @@ class ResponseBuilderService:
         "function": {"name", "arguments": "<json string>"}}); Ollama clients
         expect {"function": {"name", "arguments": {...}}} with arguments as a
         JSON object. Entries already in native shape pass through unchanged, so
-        the conversion is idempotent. Unparseable argument strings degrade to an
-        empty object with a warning rather than failing the response.
+        the conversion is idempotent. Omit malformed calls so a partial
+        argument list cannot become an executable call with defaults.
 
         Args:
             tool_calls (Optional[List[Dict[str, Any]]]): Tool calls in OpenAI or
@@ -378,19 +396,22 @@ class ResponseBuilderService:
         for tool_call in tool_calls:
             if not isinstance(tool_call, dict):
                 continue
-            function = tool_call.get("function") or {}
-            arguments = function.get("arguments")
+            function = tool_call.get("function")
+            if not isinstance(function, dict):
+                continue
+            name = function.get("name")
+            if not isinstance(name, str) or not name.strip():
+                continue
+            arguments = function.get("arguments", {})
             if isinstance(arguments, str):
                 try:
-                    parsed = json.loads(arguments) if arguments.strip() else {}
-                    arguments = parsed if isinstance(parsed, dict) else {}
-                except json.JSONDecodeError:
-                    logger.warning("Tool-call arguments were not valid JSON; sending empty "
-                                   "arguments to the Ollama client.")
-                    arguments = {}
-            elif not isinstance(arguments, dict):
-                arguments = {}
-            converted.append({"function": {"name": function.get("name", ""), "arguments": arguments}})
+                    arguments = json.loads(arguments) if arguments.strip() else {}
+                except (ValueError, RecursionError):
+                    arguments = None
+            if not isinstance(arguments, dict):
+                logger.error("Omitted an Ollama tool call with malformed arguments.")
+                continue
+            converted.append({"function": {"name": name, "arguments": arguments}})
         return converted
 
     def build_ollama_chat_response(self, full_text: str, model_name: str, request_id: Optional[str] = None,
@@ -414,13 +435,15 @@ class ResponseBuilderService:
             "role": "assistant",
             "content": full_text
         }
-        if tool_calls is not None:
-            message["tool_calls"] = self._convert_tool_calls_to_ollama_format(tool_calls)
+        finish_reason = _text_finish_reason(full_text)
+        calls = self.convert_tool_calls_to_ollama_format(tool_calls) if finish_reason != "length" else None
+        if calls:
+            message["tool_calls"] = calls
         response = {
             "model": model_name,
             "created_at": _utc_now_iso(),
             "message": message,
-            "done_reason": "stop",
+            "done_reason": finish_reason,
             "done": True,
             "total_duration": 4505727700, "load_duration": 23500100,
             "prompt_eval_count": 15, "prompt_eval_duration": 4000000,
@@ -469,7 +492,7 @@ class ResponseBuilderService:
         """
         if finish_reason is None:
             return None
-        return "length" if finish_reason == "length" else "stop"
+        return "length" if finish_reason in ("length", "max_tokens") else "stop"
 
     def build_ollama_generate_chunk(self, token: str, finish_reason: Optional[str], request_id: Optional[str] = None) -> Dict[str, Any]:
         """
@@ -522,8 +545,10 @@ class ResponseBuilderService:
             "role": "assistant",
             "content": token
         }
-        if tool_calls is not None:
-            message["tool_calls"] = self._convert_tool_calls_to_ollama_format(tool_calls)
+        done_reason = self._map_ollama_done_reason(finish_reason)
+        calls = self.convert_tool_calls_to_ollama_format(tool_calls) if done_reason != "length" else None
+        if calls:
+            message["tool_calls"] = calls
         done = finish_reason is not None
         response = {
             "model": self._get_model_name(),
@@ -532,7 +557,7 @@ class ResponseBuilderService:
             "done": done
         }
         if done:
-            response["done_reason"] = self._map_ollama_done_reason(finish_reason)
+            response["done_reason"] = done_reason
         if request_id:
             response["request_id"] = request_id
         return response

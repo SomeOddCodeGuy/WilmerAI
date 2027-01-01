@@ -23,12 +23,8 @@ The pattern relies on three distinct workflows:
 [Start] -> [A: Orchestrator] -> [B: Recursive Core] --(loops)--> [B: Recursive Core] --(exits)--> [C: Final Processor] -> [A: Orchestrator] -> [End]
 ```
 
-> Important Note: When crafting a recursive workflow, creating one that actually works is the paramount objective.
-> If a user requests a workflow structure that is irreconcilable with the structure a recursive workflow should
-> follow, be sure to prompt the user and discuss before continuing.
->
-> Ultimately, the objective will likely be to try to achieve the *spirit* of what the user is asking, while maintaining
-> the appropriate structure necessary to run the recursion.
+> Choose the pass count and the work for each pass in the workflow. Keep model output in the
+> accumulated results and use a separate numeric counter to control recursion.
 
 -----
 
@@ -64,9 +60,9 @@ itself.
     * **Purpose:** To kick off the iterative process.
     * **`workflowName`:** The name of your `Recursive Core` workflow (Workflow B).
     * **`scoped_variables`:** This is critical. It passes the initial state to the loop.
-      ```json
+      ```jsonc
       "scoped_variables": [
-        "{agent1Input}",       // The original problem/data
+        "{chat_user_prompt_last_one}", // The original request
         "{agent1Output}",      // The initial counter (0)
         "{agent2Output}"       // The initial accumulator
       ]
@@ -96,57 +92,40 @@ the loop.
 
 **Structure:**
 
-* **Node 1: Check Max Iterations**
+* **Node 1: Perform One Unit of Work**
 
-    * **Type:** `Conditional`
-    * **Purpose:** A safety valve to prevent infinite loops. Compares the current counter against a hardcoded maximum.
-    * **`condition`:** `"{agent2Input} >= 4"` (assuming counter is the second input)
+    * **Type:** `Standard` or `CustomWorkflow`
+    * **Purpose:** Process the input in `{agent1Input}`. For example, select one of four report sections
+      by the zero-based counter `{agent2Input}` and draft just that section.
 
-* **Node 2: Perform One Unit of Work**
-
-    * **Type:** `Standard`, `CustomWorkflow`, or any other node.
-    * **Purpose:** This is where you perform the actual task for a single iteration (e.g., call an LLM to analyze data,
-      search a database, refine a query). It uses `{agent1Input}` (the problem) and `{agent3Input}` (the accumulator) as
-      context.
-
-* **Node 3: Decide to Continue or Stop**
-
-    * **Type:** `Standard` or `Conditional`
-    * **Purpose:** Analyzes the result from Node 2 to make a logical decision. For example, an LLM might determine if
-      the task is complete and output `CONTINUE` or `STOP`.
-
-* **Node 4: Increment Counter**
+* **Node 2: Increment Counter**
 
     * **Type:** `ArithmeticProcessor`
     * **`expression`:** `"{agent2Input} + 1"`
 
-* **Node 5: Update Accumulator**
+* **Node 3: Update Accumulator**
 
     * **Type:** `StringConcatenator`
-    * **Purpose:** Appends the result of this pass (from Node 2) to the accumulated results from previous passes.
-    * **`strings`:** `["{agent3Input}", "{agent2Output}"]`
-    * **`delimiter`:** `"\n\n---\n\n"` (or any other separator)
+    * **`strings`:** `["{agent3Input}", "{agent1Output}"]`
+    * **`delimiter`:** `"\n\n---\n\n"`
 
-* **Node 6: Evaluate Loop Condition**
+* **Node 4: Check for Remaining Sections**
 
     * **Type:** `Conditional`
-    * **Purpose:** Combines the stop conditions into a final boolean `TRUE`/`FALSE`.
-    * **`condition`:** `"{agent1Output} == FALSE AND {agent3Output} == CONTINUE"`
-        * This checks that the max iteration limit has *not* been reached AND the logical check decided to continue.
+    * **`condition`:** `"{agent2Output} < 4"`
 
-* **Node 7: The Recursive Branch**
+* **Node 5: The Recursive Branch**
 
     * **Type:** `ConditionalCustomWorkflow`
-    * **`conditionalKey`:** `"{agent6Output}"` (the result of the combined check)
-    * **`conditionalWorkflows`:**
-        * **`"TRUE"`:** The filename of **this same workflow** (`Recursive Core`). This is the recursive call.
-        * **`"FALSE"`:** The filename of the `Final Processor` workflow (Workflow C). This is the exit path.
-    * **`scoped_variables`:** Passes the **updated state** to the next step.
-      ```json
+    * **`conditionalKey`:** `"{agent4Output}"`
+    * **`conditionalWorkflows`:** Map `"TRUE"` to Workflow B and `"Default"` to Workflow C.
+      The fourth pass increments the counter to four, so this branch exits without a fifth pass.
+    * **`scoped_variables`:** Both workflows receive the updated state.
+      ```jsonc
       "scoped_variables": [
-        "{agent1Input}",       // Original problem (usually unchanged)
-        "{agent4Output}",      // The NEW, incremented counter
-        "{agent5Output}"       // The NEW, updated accumulator
+        "{agent1Input}",  // Original request
+        "{agent2Output}", // Incremented counter
+        "{agent3Output}"  // Updated accumulator
       ]
       ```
 
@@ -169,8 +148,7 @@ formatting step.
     * **Type:** `Standard`
     * **Purpose:** To process the raw, accumulated data into a final, polished response.
     * **`systemPrompt`:** Instructs an LLM on how to synthesize the input.
-    * **`prompt`:** `Please synthesize the following multi-pass data into a final report:\n\n{agent1Input}` (assuming
-      the accumulator is the first input).
+    * **`prompt`:** `Please synthesize the following multi-pass data into a final report:\n\n{agent3Input}`.
     * **`returnToUser`:** `true` (within the context of this sub-workflow).
 
 > Important Note on Synthesis: While the best result from synthesis is passing as much history as possible between

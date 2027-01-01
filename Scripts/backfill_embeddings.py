@@ -12,6 +12,9 @@
 # backfills a small batch per memory cycle (embeddingBackfillBatchSize). This
 # script just does the whole backlog at once for users with years of memories.
 #
+# Backfill sends readable memory text to the embedding endpoint. Check the
+# destination and its data policy before running the script.
+#
 # Examples (from the project root):
 #   python Scripts/backfill_embeddings.py --db Public/DiscussionIds/mychat/vector_memory.db \
 #       --url http://localhost:8081 --model nomic-embed-text

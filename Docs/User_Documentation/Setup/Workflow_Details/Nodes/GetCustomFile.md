@@ -152,7 +152,7 @@ date-based file paths. This is useful for loading session-specific notes, daily 
 * **`{Discussion_Directory}`**: The canonical, optionally API-key-scoped folder for the current discussion. Use this
   for per-discussion files.
 * **`{Discussion_Id}`**: The raw discussion identifier. Do not use it by itself as a storage boundary.
-* **`{YYYY_MM_DD}`**: Today's date in underscore-separated format (e.g., `2025_12_07`). Useful for daily logs.
+* **`{YYYY_MM_DD}`**: Today's date in underscore-separated format (e.g., `2026_01_01`). Useful for daily logs.
 * Any other workflow variable (e.g., `{agent1Output}`, custom variables defined in the workflow JSON).
 
 #### Example: Loading Per-Conversation Notes
@@ -178,7 +178,7 @@ resolved path automatically includes its storage scope.
 }
 ```
 
-If today is December 7, 2025, this will load the file `/data/logs/2025_12_07_actions.txt`.
+If today is January 1, 2026, this will load the file `/data/logs/2026_01_01_actions.txt`.
 
 #### Example: Combining Multiple Variables
 

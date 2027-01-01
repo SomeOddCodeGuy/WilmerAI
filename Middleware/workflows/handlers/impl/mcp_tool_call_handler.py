@@ -1,10 +1,12 @@
-# /Middleware/workflows/handlers/impl/mcp_tool_call_handler.py
+# Middleware/workflows/handlers/impl/mcp_tool_call_handler.py
+"""Invoke a configured MCP tool and apply the node's error policy."""
 
 from typing import Any, Dict
 
+from Middleware.utilities.recovery_utils import report_degradation
 from Middleware.workflows.tools.mcp_client_tool import MCPClient, MCPToolCallError
 from Middleware.workflows.handlers.base.base_workflow_node_handler import BaseHandler
-from Middleware.workflows.handlers.impl.extension_node_helpers import maybe_stream, validate_timeout
+from Middleware.workflows.handlers.impl.extension_node_helpers import WorkflowErrorText, maybe_stream, validate_timeout
 from Middleware.workflows.models.execution_context import ExecutionContext
 
 from Middleware.utilities.sensitive_logging_utils import get_sensitive_logger
@@ -42,8 +44,8 @@ class MCPToolCallHandler(BaseHandler):
             context (ExecutionContext): The central object containing all runtime data for the node.
 
         Returns:
-            Any: The tool result as a string, or a streaming generator wrapping it
-                 when `context.stream` is True.
+            Any: The tool result as a string or a stream. A returned failure is
+                marked text for later nodes, even when the client requests a stream.
 
         Raises:
             ValueError: If required config is missing, an enum field has an invalid
@@ -71,10 +73,7 @@ class MCPToolCallHandler(BaseHandler):
         resolved_tool = self.workflow_variable_service.apply_variables(str(tool), context)
         arguments = self._resolve_arguments(config.get("arguments"), context)
 
-        logger.debug(
-            "MCPToolCall invoking %s.%s (timeout=%s)",
-            resolved_server, resolved_tool, timeout,
-        )
+        logger.debug("MCPToolCall invoking tool (timeout=%s)", timeout)
 
         try:
             result = self.mcp_client.call_tool(
@@ -84,10 +83,11 @@ class MCPToolCallHandler(BaseHandler):
                 timeout=timeout,
             )
         except MCPToolCallError as exc:
-            logger.warning("MCPToolCall failed: %s", exc)
             if on_error == "raise":
+                logger.warning("MCPToolCall failed: %s", exc)
                 raise
-            return maybe_stream(str(exc), context)
+            report_degradation("MCPToolCall", "No tool result. Check the server settings and connection.")
+            return WorkflowErrorText(exc.node_output)
 
         return maybe_stream(result, context)
 

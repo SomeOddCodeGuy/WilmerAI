@@ -1,7 +1,8 @@
-# tests/workflows/handlers/impl/test_curl_command_handler.py
+# Tests/workflows/handlers/impl/test_curl_command_handler.py
 
 import json
 import subprocess
+import traceback
 import types
 
 import pytest
@@ -252,8 +253,9 @@ def test_nonzero_exit_raises_by_default(curl_handler, mocker):
     _patch_popen(mocker, _fake(stdout="", stderr="connect refused", returncode=7))
     context = _make_context({"type": "CurlCommand", "args": ["http://x"]})
 
-    with pytest.raises(RuntimeError, match="status 7"):
+    with pytest.raises(RuntimeError, match="status 7") as error:
         curl_handler.handle(context)
+    assert "connect refused" not in str(error.value)
 
 
 def test_nonzero_exit_returns_when_on_error_return(curl_handler, mocker):
@@ -274,11 +276,18 @@ def test_nonzero_exit_returns_when_on_error_return(curl_handler, mocker):
 
 
 def test_timeout_raises_by_default(curl_handler, mocker):
-    _patch_popen(mocker, _fake(hang=True))
-    context = _make_context({"type": "CurlCommand", "args": ["http://x"], "timeout": 2})
+    _patch_popen(mocker, _fake(hang=True, stdout="partial output", stderr="private diagnostic"))
+    context = _make_context({
+        "type": "CurlCommand",
+        "args": ["-H", "Authorization: synthetic-header", "http://x"],
+        "timeout": 2,
+    })
 
-    with pytest.raises(subprocess.TimeoutExpired):
+    with pytest.raises(subprocess.TimeoutExpired) as error:
         curl_handler.handle(context)
+    assert error.value.cmd == "curl"
+    assert error.value.timeout == 2
+    assert error.value.output is None and error.value.stderr is None
 
 
 def test_timeout_returns_message_when_on_error_return(curl_handler, mocker):
@@ -504,6 +513,25 @@ def test_body_exceeding_cap_full_format_envelope(curl_handler, mocker):
     assert parsed["returncode"] is None
     assert "error" in parsed
     assert parsed["stdout"] == "01234567"  # truncated to the cap
+
+
+@pytest.mark.parametrize("value", [
+    "-private-marker", "@private-marker", "private-marker://example", "https://private-marker.invalid",
+])
+def test_substitution_errors_omit_resolved_values_and_templates(curl_handler, mocker, value):
+    """Keep argument contents out of the traceback logged by the workflow."""
+    curl_handler.workflow_variable_service.apply_variables.side_effect = lambda template, context: value
+    popen = _patch_popen(mocker, _fake())
+    context = _make_context({
+        "type": "CurlCommand", "args": ["{private-template}"],
+        "blockOptionInjection": True, "allowedHosts": ["example.invalid"],
+    })
+    with pytest.raises(ValueError, match="CurlCommand blocked") as error:
+        curl_handler.handle(context)
+    diagnostic = "".join(traceback.format_exception(error.value))
+    assert "private-marker" not in diagnostic
+    assert "private-template" not in diagnostic
+    popen.assert_not_called()
 
 
 def test_block_option_injection_rejects_substituted_flag(curl_handler, mocker):

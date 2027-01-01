@@ -5,32 +5,31 @@ iterative logic and its role as the core engine for creating and updating rollin
 
 ### Core Purpose
 
-The **`chatSummarySummarizer`** is a low-level **creator node** that manages the iterative process of updating
-the rolling chat summary. It is designed to handle a large number of new memory chunks by processing them in intelligent
-batches, preventing the LLM context from becoming too large and ensuring a coherent, evolving summary over a long
-conversation.
+The **`chatSummarySummarizer`** node updates a discussion's rolling summary from saved memory chunks.
+Batching limits how many new chunks go into each prompt.
 
 -----
 
 ### Internal Execution Flow
 
-1. **Gather Inputs**: The node first uses internal logic (similar to `ChatSummaryMemoryGatheringTool` and
-   `GetCurrentSummaryFromFile`) to collect the existing chat summary and all new, unprocessed memory chunks.
-2. **Threshold Check**: It checks if the number of new memory chunks meets the `minMemoriesPerSummary` threshold. If
-   not, it stops.
-3. **Batch Processing Loop**: If the number of new chunks exceeds the `loopIfMemoriesExceed` value, it enters a `while`
-   loop. In each iteration of the loop, it:
-    * Takes a batch of new memory chunks.
-    * Calls an LLM using the provided prompts, feeding it the *previous summary* and the *current batch*.
-    * The LLM's output becomes the *new* summary for the next iteration.
-    * This continues until all batches are processed.
-4. **Final Update**: The final generated summary is saved to the summary file.
+1. The node reads the current summary and pending memory chunks. With no new chunks it returns the current summary.
+2. With either placeholder in the prompts, the node processes batches of `loopIfMemoriesExceed` chunks while more
+   than that number remain. It processes the final batch when it has at least `minMemoriesPerSummary` chunks.
+3. Each saved result replaces the summary and records the last memory covered by that batch.
+   Blank text, a reported output limit or a failed save stops processing. The node returns the last
+   available summary. A missing summary yields `There is not yet a summary file`. An initial summary read
+   error yields empty text. If the check before saving cannot read the summary again, the node
+   returns the last accepted summary. If another request in the same process saves a different summary
+   during generation, the node discards its draft. A later run can retry the unfinished work.
+
+With neither placeholder, the node makes one call using the configured prompts whenever new chunks exist.
+The same checks apply to that result.
 
 -----
 
 ### The `[CHAT_SUMMARY]` and `[LATEST_MEMORIES]` Placeholders
 
-These are special, context-specific keywords that are essential for this node to function.
+Use both placeholders to include the previous summary and the new memories in each batch.
 
 * **Valid Context**: They can **only** be used within the `prompt` and `systemPrompt` strings of a
   `chatSummarySummarizer` node.
@@ -46,18 +45,21 @@ These are special, context-specific keywords that are essential for this node to
 | Property                      | Type    | Required? | Description                                                                                                                          |
 |:------------------------------|:--------|:----------|:-------------------------------------------------------------------------------------------------------------------------------------|
 | **`type`**                    | String  | Yes     | Must be exactly `"chatSummarySummarizer"`.                                                                                           |
-| **`systemPrompt` / `prompt`** | String  | Yes     | The prompts for the summarization LLM. **Must** use the `[CHAT_SUMMARY]` and `[LATEST_MEMORIES]` placeholders to function correctly. |
-| **`endpointName`**            | String  | No      | The LLM endpoint to use for summarization. **Supports LIMITED variables: only `{agent#Input}` from parent workflows and static workflow variables, NOT `{agent#Output}`.**|
-| **`preset`**                  | String  | No      | The generation preset to use. **Supports LIMITED variables like endpointName.**                                                      |
-| **`minMemoriesPerSummary`**   | Integer | No      | **Default: `3`**. The minimum number of new memory chunks required to trigger a summary update at all.                               |
-| **`loopIfMemoriesExceed`**    | Integer | No      | **Default: `3`**. The batch size for processing new memories. If 7 new memories exist, it will run 3 times (3, 3, 1).                |
+| **`systemPrompt` / `prompt`** | String  | Yes     | The prompts for the summarization LLM. Use `[CHAT_SUMMARY]` and `[LATEST_MEMORIES]` for rolling updates. |
+| **`endpointName`**            | String  | Yes, for generation | The LLM endpoint to use for summarization. **Supports LIMITED variables: only `{agent#Input}` from parent workflows and static workflow variables, NOT `{agent#Output}`.**|
+| **`preset`**                  | String  | Yes, for generation | The generation preset to use. **Supports LIMITED variables like endpointName.** |
+| **`minMemoriesPerSummary`**   | Integer | No      | Minimum size of the final batch. Defaults to `3`. |
+| **`loopIfMemoriesExceed`**    | Integer | No      | Batch size. Defaults to `3`. With both defaults, seven new memories produce two batches of three and leave one pending. |
 
 -----
 
 ### Workflow Strategy and Annotated Example
 
-This node is the core of a manual summary update workflow, often used after `ChatSummaryMemoryGatheringTool` and before
-`WriteCurrentSummaryToFileAndReturnIt`.
+Place `chatSummarySummarizer` before the final responder and leave `is_responder` off on the summarizer.
+This lets it receive the complete text it needs to save each batch. A streaming responder receives a generator.
+Use the summary directly in the responder's prompt.
+Passing the output to `WriteCurrentSummaryToFileAndReturnIt` would mark the newest memory as covered,
+even if some chunks are still pending.
 
 Annotated JSON example. Remove comments before saving it as a configuration file.
 
@@ -69,8 +71,8 @@ Annotated JSON example. Remove comments before saving it as a configuration file
   "loopIfMemoriesExceed": 5,
   "systemPrompt": "You are a summarization AI. Your task is to seamlessly integrate new conversation memories into the existing summary.",
   "prompt": "EXISTING SUMMARY:\n[CHAT_SUMMARY]\n\n---\n\nNEW MEMORIES TO INTEGRATE:\n[LATEST_MEMORIES]\n\n---\n\nPRODUCE THE NEW, UPDATED SUMMARY:",
-  "endpointName": "Text-Processing-Endpoint",
-  "preset": "Summarizer_Preset"
+  "endpointName": "Memory-Generation-Endpoint",
+  "preset": "Memory-Generation-Endpoint"
   // --- BEHAVIOR CONTROL ---
   // This node will only run if there are at least 2 new memories.
   // It will process them in batches of 5 to create the final summary,

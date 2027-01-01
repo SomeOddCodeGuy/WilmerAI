@@ -5,6 +5,7 @@ from unittest.mock import MagicMock, patch, call
 
 import pytest
 
+from Middleware.models.generated_text import CappedText
 from Middleware.workflows.handlers.impl.context_compactor_handler import (
     ContextCompactorHandler,
     _get_compactor_lock,
@@ -290,7 +291,7 @@ class TestHandle:
                                                   handler, base_context, sample_settings):
         """First-time compaction with an already-long conversation summarizes the Old
         window AND folds the pre-Old history into Oldest: both state files are written,
-        the old file first."""
+        with the Old boundary saved last."""
         mock_load_config.return_value = sample_settings
         mock_read.side_effect = [
             [],
@@ -311,8 +312,8 @@ class TestHandle:
         assert mock_update.call_count == 2
         written_paths = [c.args[1] for c in mock_update.call_args_list]
         assert written_paths == [
-            "/fake/disc-test_context_compactor_old.json",
             "/fake/disc-test_context_compactor_oldest.json",
+            "/fake/disc-test_context_compactor_old.json",
         ]
 
     @patch("Middleware.workflows.handlers.impl.context_compactor_handler.update_chunks_with_hashes")
@@ -366,19 +367,14 @@ class TestHandle:
         mock_load_config.return_value = sample_settings
         cached_old = [("Cached old summary", "h1"), ("__boundary__", "h2")]
         cached_oldest = [("Cached oldest summary", "h3")]
-        mock_read.side_effect = [
-            [],  # old state (empty -> compaction-worthy)
-            [],  # oldest state
-            cached_old,  # _return_cached_output reads
-            cached_oldest,
-        ]
+        mock_read.side_effect = [cached_old, cached_oldest]
         base_context.messages = _make_messages(15, token_size_per_msg=100)
 
         lock = _get_compactor_lock("disc-test")
         assert lock.acquire(blocking=False)
         try:
-            with patch.object(handler, '_calculate_boundaries',
-                              return_value={"old_start_idx": 0, "recent_start_idx": 3}), \
+            with patch("Middleware.workflows.handlers.impl.context_compactor_handler.discussion_path_is_missing",
+                       return_value=False), \
                     patch.object(handler, '_run_compaction') as mock_run:
                 result = handler.handle(base_context)
         finally:
@@ -394,7 +390,7 @@ class TestHandle:
 
 @pytest.mark.usefixtures("patch_compactor_file_paths")
 class TestEstimationLevelScaling:
-    """Invariant K (compactor half): wilmerContextEstimationLevel in the compactor
+    """wilmerContextEstimationLevel in the compactor
     settings scales the recent/old section token budgets. Config-local: it applies
     whenever set, with NO clampPromptToContextWindow gating. Conservative / absent
     leaves the budgets unchanged."""
@@ -436,6 +432,27 @@ class TestEstimationLevelScaling:
 
 class TestRunCompaction:
     """Tests for the _run_compaction method."""
+
+    @pytest.mark.parametrize("failed_step", [0, 1, 2])
+    @pytest.mark.parametrize("output", ["  ", CappedText("partial")])
+    def test_empty_summary_keeps_prior_state_and_retries(self, handler, base_context, sample_settings, failed_step, output):
+        """Incomplete generation must neither store the source nor advance a boundary."""
+        messages = _make_messages(8)
+        boundaries = {"old_start_idx": 2, "recent_start_idx": 6}
+        old = [("prior", "recent"), ("__boundary__", "0:" + _hash(messages[0]["content"]))]
+        args = (base_context, sample_settings, messages, boundaries, old, [("prior rolling", "hash")], True, "disc")
+        replies = ["current", "shifted", "rolling"]
+        with patch.object(handler, "_save_state") as save:
+            with patch.object(handler, "_call_llm", side_effect=replies[:failed_step] + [output]):
+                handler._run_compaction(*args)
+            save.assert_not_called()
+            assert handler._should_compact(messages, boundaries, old) == (True, True)
+            with patch.object(handler, "_call_llm", side_effect=replies):
+                handler._run_compaction(*args)
+            saved = {c.args[1]: c.args[2] for c in save.call_args_list}
+            assert saved["old"][0][0] == "current"
+            assert saved["oldest"][0][0] == "rolling"
+            assert handler._should_compact(messages, boundaries, saved["old"]) == (False, False)
 
     def test_compaction_without_boundary_shift(self, handler, base_context, sample_settings):
         """A genuine no-shift cycle (previous Old boundary equals the current one)
@@ -737,18 +754,6 @@ class TestGenerateOldSection:
         assert "[MESSAGES_TO_SUMMARIZE]" not in captured_prompts[0]
         assert "[RECENT_MESSAGES]" not in captured_prompts[0]
 
-    def test_empty_llm_response_falls_back_to_original_text(self, handler, base_context, sample_settings):
-        """A whitespace-only LLM response preserves the original messages text
-        instead of destroying the Old window content."""
-        old_messages = [{"role": "user", "content": "old msg"}]
-        recent_messages = [{"role": "assistant", "content": "recent msg"}]
-
-        with patch.object(handler, '_call_llm', return_value="   "):
-            result = handler._generate_old_section(old_messages, recent_messages, sample_settings, base_context)
-
-        assert result == "user: old msg"
-
-
 class TestGenerateNeutralSummary:
     """Tests for _generate_neutral_summary."""
 
@@ -768,16 +773,6 @@ class TestGenerateNeutralSummary:
         assert "shifted content" in captured_prompts[0]
         assert "[MESSAGES_TO_SUMMARIZE]" not in captured_prompts[0]
 
-    def test_empty_llm_response_falls_back_to_original_text(self, handler, base_context, sample_settings):
-        """An empty LLM response preserves the shifted messages text."""
-        shifted_messages = [{"role": "assistant", "content": "shifted content"}]
-
-        with patch.object(handler, '_call_llm', return_value=""):
-            result = handler._generate_neutral_summary(shifted_messages, sample_settings, base_context)
-
-        assert result == "assistant: shifted content"
-
-
 class TestUpdateOldestSection:
     """Tests for _update_oldest_section."""
 
@@ -796,15 +791,6 @@ class TestUpdateOldestSection:
         assert "new text" in captured_prompts[0]
         assert "[EXISTING_SUMMARY]" not in captured_prompts[0]
         assert "[NEW_CONTENT]" not in captured_prompts[0]
-
-    def test_empty_llm_response_preserves_existing_summary(self, handler, base_context, sample_settings):
-        """An empty LLM response keeps the existing rolling summary rather than
-        replacing it with nothing."""
-        with patch.object(handler, '_call_llm', return_value=""):
-            result = handler._update_oldest_section("existing text", "new text", sample_settings, base_context)
-
-        assert result == "existing text"
-
 
 class TestCallLlm:
     """Tests for _call_llm."""
@@ -1151,6 +1137,13 @@ class TestReturnCachedOutput:
 class TestGetCompactorLock:
     """Tests for the _get_compactor_lock module-level function."""
 
+    @pytest.fixture(autouse=True)
+    def _isolated_live_locks(self, mocker):
+        from weakref import WeakValueDictionary
+        from Middleware.workflows.handlers.impl import context_compactor_handler
+
+        mocker.patch.object(context_compactor_handler, "_live_compactor_locks", WeakValueDictionary())
+
     def setup_method(self):
         """Clear the global lock dict before each test to ensure isolation."""
         with _compactor_locks_guard:
@@ -1209,3 +1202,53 @@ class TestGetCompactorLock:
             assert "disc-0" in _compactor_locks
         finally:
             oldest_lock.release()
+
+
+@pytest.mark.parametrize("failure", ["path", "read"])
+def test_inaccessible_oldest_cache_defers_compaction(handler, base_context, sample_settings, mocker, failure):
+    from Middleware.workflows.handlers.impl import context_compactor_handler as compactor
+
+    base_context.messages = _make_messages(15)
+    mocker.patch.object(handler, "_load_settings", return_value=sample_settings)
+    lookup = mocker.patch.object(handler, "_state_filepath", side_effect=["old", "oldest"])
+    saved = {"old": [("prior", "older")], "oldest": [("rolling", "start")]}
+    mocker.patch.object(compactor, "_compactor_locks", {})
+    read = mocker.patch.object(compactor, "read_chunks_with_hashes", side_effect=[saved["old"], PermissionError])
+    if failure == "path":
+        lookup.side_effect = ["old", PermissionError]
+    generate = mocker.patch.object(handler, "_call_llm", side_effect=["updated", "shift", "combined"])
+    mocker.patch.object(compactor, "update_chunks_with_hashes",
+                        side_effect=lambda chunks, path, **kw: saved.update({path: chunks}))
+    assert "prior" in handler.handle(base_context)
+    generate.assert_not_called()
+    lookup.side_effect = lambda discussion, section, key: section
+    read.side_effect = lambda path, **kw: saved[path]
+    assert "combined" in handler.handle(base_context)
+    assert saved["old"][0][0] == "updated"
+
+
+@pytest.mark.parametrize("unwritable", ["oldest", "old"])
+def test_failed_save_keeps_boundary_eligible_for_retry(handler, base_context, sample_settings, mocker, unwritable):
+    from Middleware.workflows.handlers.impl import context_compactor_handler as compactor
+
+    base_context.messages = _make_messages(15)
+    mocker.patch.object(handler, "_load_settings", return_value=sample_settings)
+    mocker.patch.object(compactor, "_compactor_locks", {})
+    saved = {"old": [("prior", "older")], "oldest": [("rolling", "start")]}
+    mocker.patch.object(handler, "_state_filepath", side_effect=lambda discussion, section, key: section)
+    mocker.patch.object(compactor, "read_chunks_with_hashes", side_effect=lambda path, **kw: saved[path])
+    generate = mocker.patch.object(handler, "_call_llm", side_effect=["updated", "shift", "combined"] * 2)
+
+    def save(chunks, path, **kwargs):
+        if path == unwritable:
+            raise PermissionError
+        saved[path] = chunks
+
+    mocker.patch.object(compactor, "update_chunks_with_hashes", side_effect=save)
+    assert "prior" in handler.handle(base_context)
+    assert saved["old"] == [("prior", "older")]
+    expected_calls = 4 if unwritable == "old" else 6
+    unwritable = None
+    assert "combined" in handler.handle(base_context)
+    assert saved["old"][0][0] == "updated"
+    assert generate.call_count == expected_calls

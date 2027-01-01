@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import traceback
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from types import SimpleNamespace
@@ -115,8 +116,10 @@ def test_call_tool_wraps_generic_exception(mocker):
 
     mocker.patch.object(mcp_client_tool, "_run_tool_call", fake_run_tool_call)
 
-    with pytest.raises(MCPToolCallError, match="boom"):
+    with pytest.raises(MCPToolCallError, match="MCP call failed") as error:
         MCPClient().call_tool("srv", "tool", {})
+    assert "boom" not in "".join(traceback.format_exception(error.value))
+    assert "boom" in error.value.node_output
 
 
 def test_call_tool_preserves_mcp_error(mocker):
@@ -216,7 +219,7 @@ def test_call_tool_unwraps_mcp_error_from_task_group(mocker):
 
 
 def test_call_tool_unwraps_generic_error_from_task_group(mocker):
-    """A real transport error wrapped in a task group surfaces its own message."""
+    """Keep grouped transport details in selected error output and out of diagnostics."""
     mocker.patch(
         "Middleware.workflows.tools.mcp_client_tool.load_mcp_server_config",
         return_value={"transport": "stdio"},
@@ -231,8 +234,10 @@ def test_call_tool_unwraps_generic_error_from_task_group(mocker):
 
     with pytest.raises(MCPToolCallError) as excinfo:
         MCPClient().call_tool("srv", "tool", {})
-    assert "connection refused" in str(excinfo.value)
-    assert "TaskGroup" not in str(excinfo.value)
+    diagnostic = "".join(traceback.format_exception(excinfo.value))
+    assert "connection refused" in excinfo.value.node_output
+    assert "connection refused" not in diagnostic
+    assert "TaskGroup" not in diagnostic
 
 
 def test_call_tool_unwraps_nested_task_group(mocker):
@@ -532,7 +537,9 @@ def test_call_tool_in_session_raises_when_tool_reports_error(mocker):
 
     server_config = {"transport": "stdio", "command": "true", "args": [], "env": None, "cwd": None}
 
-    with pytest.raises(MCPToolCallError, match="bad path"):
+    with pytest.raises(MCPToolCallError, match="reported an error") as error:
         asyncio.run(mcp_client_tool._run_tool_call(
             server_config, "srv", "ping", {}, timeout=1.0
         ))
+    assert "bad path" not in "".join(traceback.format_exception(error.value))
+    assert error.value.node_output == "MCP tool 'ping' reported an error: bad path"

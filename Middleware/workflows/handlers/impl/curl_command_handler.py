@@ -1,4 +1,6 @@
-# /Middleware/workflows/handlers/impl/curl_command_handler.py
+# Middleware/workflows/handlers/impl/curl_command_handler.py
+
+"""Run a configured curl command and return the selected output."""
 
 import json
 import logging
@@ -9,9 +11,10 @@ from typing import Any, Dict, FrozenSet, List
 
 from Middleware.utilities.network_security_utils import check_url_allowed
 from Middleware.utilities.process_utils import run_process_readers
+from Middleware.utilities.recovery_utils import report_degradation
 from Middleware.workflows.handlers.base.base_workflow_node_handler import BaseHandler
 from Middleware.workflows.handlers.impl.extension_node_helpers import (
-    maybe_stream, resolve_allowed_hosts, validate_bool, validate_max_bytes, validate_timeout,
+    WorkflowErrorText, maybe_stream, resolve_allowed_hosts, validate_bool, validate_max_bytes, validate_timeout,
 )
 from Middleware.workflows.models.execution_context import ExecutionContext
 
@@ -94,8 +97,9 @@ class CurlCommandHandler(BaseHandler):
             context (ExecutionContext): The central object containing all runtime data for the node.
 
         Returns:
-            Any: A string payload (stdout, combined output, or JSON-serialized envelope),
-                 or a streaming generator wrapping that payload when `context.stream` is True.
+            Any: A string payload (stdout, combined output, or JSON-serialized envelope)
+                or a stream. Timeout results are available to later nodes and omitted
+                from direct replies.
 
         Raises:
             ValueError: If required config is missing, malformed, has an invalid enum
@@ -193,8 +197,8 @@ class CurlCommandHandler(BaseHandler):
             context (ExecutionContext): The central object containing all runtime data for the node.
 
         Returns:
-            Any: The formatted result string, or a streaming generator wrapping it when
-                ``context.stream`` is True.
+            Any: The formatted result string or a stream. A returned timeout is
+                marked text for later nodes, even when the client requests a stream.
 
         Raises:
             FileNotFoundError: If the ``curl`` binary is not on PATH.
@@ -225,11 +229,13 @@ class CurlCommandHandler(BaseHandler):
         stderr_text = stderr_box.get("data", b"").decode("utf-8", errors="replace")
 
         if timed_out:
-            logger.warning("CurlCommand timed out after %ss", timeout)
-            exc = subprocess.TimeoutExpired(command, timeout, output=stdout_text, stderr=stderr_text)
             if on_error == "raise":
-                raise exc
-            return maybe_stream(self._format_timeout(exc, output_format, timeout), context)
+                logger.warning("CurlCommand timed out after %ss", timeout)
+                # Command arguments and captured output can contain credentials.
+                raise subprocess.TimeoutExpired(_CURL_BINARY, timeout)
+            report_degradation("CurlCommand", "Request timed out. Check the destination and timeout setting.")
+            exc = subprocess.TimeoutExpired(_CURL_BINARY, timeout, output=stdout_text, stderr=stderr_text)
+            return WorkflowErrorText(self._format_timeout(exc, output_format, timeout))
 
         if stdout_box.get("truncated"):
             message = f"CurlCommand response exceeded the {cap}-byte cap (maxResponseBytes)."
@@ -242,9 +248,7 @@ class CurlCommandHandler(BaseHandler):
 
         completed = subprocess.CompletedProcess(command, proc.returncode, stdout_text, stderr_text)
         if completed.returncode != 0 and on_error == "raise":
-            raise RuntimeError(
-                f"CurlCommand exited with status {completed.returncode}: {completed.stderr.strip()}"
-            )
+            raise RuntimeError(f"CurlCommand exited with status {completed.returncode}")
 
         return maybe_stream(self._format_result(completed, output_format), context)
 
@@ -369,7 +373,7 @@ class CurlCommandHandler(BaseHandler):
         """
         address_guard_active = block_private or bool(allowed_hosts)
         resolved: List[str] = []
-        for item in args_template:
+        for position, item in enumerate(args_template, start=1):
             template_str = str(item)
             resolved_value = self.workflow_variable_service.apply_variables(template_str, context)
             # With shell=False there is no shell injection, but curl's own
@@ -386,9 +390,7 @@ class CurlCommandHandler(BaseHandler):
             ):
                 raise ValueError(
                     "CurlCommand blocked an option-like argument produced by variable "
-                    f"substitution: {resolved_value!r} (from template {template_str!r}). "
-                    "A substituted value starting with '-' is treated by curl as an option. "
-                    "Disable 'blockOptionInjection' if this is intentional."
+                    f"substitution at position {position}. Write intended options literally in 'args'."
                 )
             # Data-file injection guard (shares the blockOptionInjection opt-in). curl
             # reads a local file when a data/upload/form value begins with '@'
@@ -406,11 +408,7 @@ class CurlCommandHandler(BaseHandler):
             ):
                 raise ValueError(
                     "CurlCommand blocked an '@'-prefixed argument produced by variable "
-                    f"substitution: {resolved_value!r} (from template {template_str!r}). "
-                    "curl reads a local file when a data/upload value begins with '@' "
-                    "(e.g. -d @file), so a substituted '@' value can read or exfiltrate a "
-                    "local file. Use '--data-raw' to send variable content literally, or "
-                    "disable 'blockOptionInjection' if this is intentional."
+                    f"substitution at position {position}. Check for an unintended local file reference."
                 )
             # Scheme-injection guard (ON by default). A value whose URL scheme was
             # introduced by substitution and is not http/https (e.g. file://, ftp://,
@@ -421,12 +419,9 @@ class CurlCommandHandler(BaseHandler):
                 injected_scheme = self._injected_dangerous_scheme(template_str, resolved_value)
                 if injected_scheme:
                     raise ValueError(
-                        f"CurlCommand blocked a '{injected_scheme}:' URL produced by variable "
-                        f"substitution: {resolved_value!r} (from template {template_str!r}). "
-                        "Only http/https schemes may be introduced via substitution; a scheme "
-                        "like file://, ftp://, scp://, dict://, or gopher:// can read local files "
-                        "or reach internal services. Write the scheme literally in the args "
-                        "template, or set 'allowSchemeInjection': true to permit substituted schemes."
+                        f"CurlCommand blocked a substituted URL scheme at position {position}. "
+                        "Only HTTP and HTTPS are allowed in substitutions. Write other intended "
+                        "schemes such as file:// literally in the args template."
                     )
             resolved.append(resolved_value)
 
@@ -439,11 +434,14 @@ class CurlCommandHandler(BaseHandler):
         # the network.
         if address_guard_active:
             for candidate in self._url_targets(resolved):
-                reason = check_url_allowed(candidate, block_private, allowed_hosts)
-                if reason:
+                try:
+                    blocked = check_url_allowed(candidate, block_private, allowed_hosts)
+                except ValueError:
+                    raise ValueError("CurlCommand could not validate an address. Check the URL.") from None
+                if blocked:
                     raise ValueError(
-                        f"CurlCommand blocked a request to a disallowed address: {reason}. "
-                        "Adjust the URL, extend 'allowedHosts', or disable 'blockPrivateAddresses'."
+                        "CurlCommand blocked a request to a disallowed address. "
+                        "Check the URL, 'allowedHosts' and 'blockPrivateAddresses'."
                     )
         return resolved
 

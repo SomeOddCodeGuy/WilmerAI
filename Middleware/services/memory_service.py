@@ -1,7 +1,11 @@
 # Middleware/services/memory_service.py
+"""Read and maintain discussion summaries and state for workflow nodes."""
+
 import json
 import logging
+import threading
 from typing import Dict, List, Tuple, Optional
+from weakref import WeakValueDictionary
 
 from Middleware.services.embedding_service import EmbeddingService
 from Middleware.utilities import text_utils, vector_db_utils, vector_math_utils
@@ -9,6 +13,7 @@ from Middleware.utilities.config_utils import get_discussion_memory_file_path, g
     get_discussion_state_document_file_path
 from Middleware.utilities.file_utils import read_chunks_with_hashes, read_plain_text_file
 from Middleware.utilities.hashing_utils import extract_text_blocks_from_hashed_chunks
+from Middleware.utilities.memory_lock_utils import get_memory_lock
 from Middleware.utilities.sensitive_logging_utils import sensitive_log
 
 from Middleware.utilities.sensitive_logging_utils import get_sensitive_logger
@@ -17,6 +22,24 @@ logger = get_sensitive_logger(__name__)
 
 # Entity expansion harvests entities from this many top base-search results.
 ENTITY_EXPANSION_SEED_ROWS = 10
+
+_summary_guard = threading.Lock()
+_live_summary_locks = WeakValueDictionary()
+_summary_locks = {}
+
+
+def get_summary_lock(discussion_id: str, api_key_hash: str | None) -> threading.Lock:
+    """Coordinate summary initialization and publication within this process.
+
+    Args:
+        discussion_id (str): Discussion owning the summary.
+        api_key_hash (str | None): Per-user storage namespace, if configured.
+
+    Returns:
+        threading.Lock: Lock to hold for file access only, outside generation.
+    """
+    with _summary_guard:
+        return get_memory_lock(discussion_id, api_key_hash, _live_summary_locks, _summary_locks, 500)
 
 
 class MemoryService:
@@ -354,9 +377,10 @@ class MemoryService:
             max_chunks = max_summary_chunks_from_file or 3
             return '--ChunkBreak--'.join(chunks[-max_chunks:])
 
-    def get_latest_memory_chunks_with_hashes_since_last_summary(self, discussion_id: str,
-                                                                encryption_key: Optional[bytes] = None,
-                                                                api_key_hash: Optional[str] = None) -> List[Tuple[str, str]]:
+    def get_latest_memory_chunks_with_hashes_since_last_summary(
+            self, discussion_id: str, encryption_key: Optional[bytes] = None,
+            api_key_hash: Optional[str] = None, *, summary_chunks: list[tuple[str, str]] | None = None
+    ) -> List[Tuple[str, str]]:
         """
         Retrieves memory chunks and hashes since the last summary was created.
 
@@ -364,6 +388,7 @@ class MemoryService:
             discussion_id (str): The ID of the discussion.
             encryption_key (Optional[bytes]): Pre-computed Fernet key for file encryption.
             api_key_hash (Optional[str]): Pre-computed hash for directory isolation.
+            summary_chunks (list | None): Use this snapshot for the bookmark. None reads the file.
 
         Returns:
             List[Tuple[str, str]]: A list of (text, hash) tuples for new memory chunks.
@@ -373,8 +398,8 @@ class MemoryService:
         if not all_memory_chunks:
             return []
 
-        summary_filepath = get_discussion_chat_summary_file_path(discussion_id, api_key_hash=api_key_hash)
-        summary_chunks = read_chunks_with_hashes(summary_filepath, encryption_key=encryption_key)
+        if summary_chunks is None:
+            summary_chunks = self.get_summary_chunks(discussion_id, encryption_key, api_key_hash)
         if summary_chunks:
             last_used_index_from_end = self.find_how_many_new_memories_since_last_summary(summary_chunks,
                                                                                           all_memory_chunks)
@@ -440,6 +465,22 @@ class MemoryService:
         filtered_chunks = [s for s in pair_chunks if s]
         return text_utils.clear_out_user_assistant_from_chunks(filtered_chunks)
 
+    def get_summary_chunks(self, discussion_id: str, encryption_key: Optional[bytes] = None,
+                           api_key_hash: Optional[str] = None) -> List[Tuple[str, str]]:
+        """Read summary text and bookmarks together.
+
+        Args:
+            discussion_id (str): Discussion owning the summary.
+            encryption_key (bytes | None): Optional key for the summary file.
+            api_key_hash (str | None): Per-user storage namespace, if configured.
+
+        Returns:
+            List[Tuple[str, str]]: Stored text and hash pairs, empty for a new summary.
+        """
+        with get_summary_lock(discussion_id, api_key_hash):
+            filepath = get_discussion_chat_summary_file_path(discussion_id, api_key_hash=api_key_hash)
+            return read_chunks_with_hashes(filepath, encryption_key=encryption_key)
+
     def get_current_summary(self, discussion_id: str,
                             encryption_key: Optional[bytes] = None,
                             api_key_hash: Optional[str] = None) -> str:
@@ -454,8 +495,7 @@ class MemoryService:
         Returns:
             str: The text of the most recent chat summary.
         """
-        filepath = get_discussion_chat_summary_file_path(discussion_id, api_key_hash=api_key_hash)
-        current_summary_chunks = read_chunks_with_hashes(filepath, encryption_key=encryption_key)
+        current_summary_chunks = self.get_summary_chunks(discussion_id, encryption_key, api_key_hash)
 
         if not current_summary_chunks:
             return "There is not yet a summary file"
@@ -468,11 +508,8 @@ class MemoryService:
         """
         Retrieves the current state document text for a discussion.
 
-        The state document is the continuously updated markdown document that
-        holds the current ground-truth state of the conversation's subject
-        matter (for example a user profile, or roleplay world state). It is
-        written by the vector memory pipeline when the state document feature
-        is enabled in the discussion ID workflow settings.
+        The vector memory pipeline can update a Markdown document, such as
+        a project brief, when the discussion's workflow settings enable it.
 
         Args:
             discussion_id (str): The ID of the discussion.

@@ -100,8 +100,8 @@ unless you specifically need shell semantics or a feature that only the `curl` b
     * With `transport: "requests"`, this is the Requests per-phase timeout for the connect attempt and each socket
       read. It is not a total wall-clock deadline, so a server that keeps trickling bytes can take longer in total.
     * With `transport: "curl"`, the value is passed to both curl's connection timeout and total transfer timeout for
-      each request hop. A process watchdog also stops curl if it fails to exit by the deadline.
-      An interruption of the node also stops curl.
+      each request hop. Wilmer tries to stop curl on interruption or timeout. If the extra one-second
+      wait for exit times out, the console reports an unconfirmed exit.
 
 * `"outputFormat"`: **(String, Optional, default `"text"`)**
 
@@ -125,6 +125,10 @@ unless you specifically need shell semantics or a feature that only the `curl` b
             * `"text"` or `"json"`: returns the response body if any, otherwise the error message.
             * `"full"`: returns a JSON string with `error`, `status_code`, `headers`, and `body` keys; missing values
               are `null`.
+
+      On a curl timeout, later nodes can use the returned result. As the responder, WebFetch sends
+      no reply text if there was no response or if you selected `"full"`. Other formats can return
+      a partial response body. Explicitly including the error in a prompt or reply can expose it.
 
 * `"proxy"`: **(String, Optional)**
 
@@ -259,9 +263,9 @@ specialist library of your choice.
 
 ### **Privacy and Network Behavior**
 
-`WebFetch` makes outbound HTTP/HTTPS calls only to the URLs you configure in a workflow JSON. Wilmer does not add a
-project-specific User-Agent, cookies, telemetry, or hidden request headers. The Requests and curl clients still send
-their normal generic protocol headers, including their generic library User-Agent. You can explicitly override the
+`WebFetch` starts at the configured URL after substitution. Enabled redirects can send requests to other
+destinations. Requests can reuse cookies within the operation as described above. Both transports send their
+usual protocol headers, including a generic User-Agent. You can explicitly override the
 User-Agent through the node's `headers` object. The curl transport disables curl configuration-file loading so local
 curl settings cannot silently add headers or credentials.
 

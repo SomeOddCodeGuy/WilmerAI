@@ -83,13 +83,13 @@ This example extracts the "name" field from a JSON object returned by a previous
 **Example Input (from `agent1Output`):**
 ```json
 {
-  "name": "Socg",
-  "file": "Socg.txt",
+  "name": "Example",
+  "file": "Example.txt",
   "description": "A mysterious character"
 }
 ```
 
-**Example Output:** `Socg`
+**Example Output:** `Example`
 
 -----
 
@@ -109,7 +109,7 @@ When extracting a nested object or array, the node returns it as a JSON string.
 **Example Input:**
 ```json
 {
-  "name": "Socg",
+  "name": "Example",
   "metadata": {"age": 25, "traits": ["brave", "clever"]}
 }
 ```

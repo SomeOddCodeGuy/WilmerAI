@@ -1,4 +1,5 @@
-# /Middleware/workflows/tools/dynamic_module_loader.py
+# Middleware/workflows/tools/dynamic_module_loader.py
+"""Resolve workflow module paths and invoke the selected Python entry point."""
 
 import importlib.util
 import os
@@ -28,9 +29,7 @@ def _resolve_module_path(module_path):
     working directory (the original behavior), so an existing setup that
     launches Wilmer from a directory where the path already resolves keeps
     working unchanged. Only when that fails is the path retried relative to
-    the project root, which makes the repo-relative paths used by shipped
-    workflow configs (e.g. ``Public/workflow_python_scripts/_isevendays_mcp_scripts/ensure_system_prompt.py``) work
-    no matter which directory Wilmer was launched from.
+    the project root so repo-relative paths work from other launch directories.
 
     Args:
         module_path (str): Absolute or relative path from the node config.
@@ -82,7 +81,7 @@ def run_dynamic_module(module_path, *args, **kwargs):
         raise FileNotFoundError(f"No file found at {module_path}")
 
     # Ensure the project root is on sys.path so a dynamic module can import sibling
-    # project packages (e.g. `Public.workflow_python_scripts._isevendays_mcp_scripts.*`, `Middleware.*`). Use the canonical
+    # project packages such as `Middleware`. Use the canonical
     # resolver rather than counting "..": this file lives three levels below the repo
     # root (Middleware/workflows/tools/), so a two-level climb would wrongly add the
     # Middleware/ package directory instead of its parent.

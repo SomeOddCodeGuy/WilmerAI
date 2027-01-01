@@ -57,10 +57,11 @@ depends on whether the client requests a streaming or non-streaming response.
       trigger cancellation. Deep within the streaming logic, `api_helpers.build_response_json()` is called for each
       token, which in turn uses the `ResponseBuilderService` to construct a well formatted JSON chunk string for
       the specific API type.
-    * **Non-Streaming**: If `stream` is false, `handle_user_prompt()` returns a single, complete string of text. The
-      handler then calls the appropriate method **directly** on the `ResponseBuilderService` (
-      e.g., `response_builder.build_openai_chat_completion_response(text)`) to construct the final, complete JSON
-      object. This object is then returned to the client using Flask's `jsonify`.
+    * **Non-Streaming**. With `stream` set to false, `handle_user_prompt()` returns text or a dictionary containing
+      `content`, `tool_calls` and `finish_reason`. The OpenAI and Ollama chat handlers pass the text and any calls
+      to `ResponseBuilderService`, then return the formatted response with Flask's `jsonify`. The chat adapters
+      keep available text and withhold calls when a buffered provider reply ends with `length` or `max_tokens`.
+      A forced tool round also checks for these limits before converting JSON text into a call.
 
 -----
 
@@ -96,17 +97,13 @@ depends on whether the client requests a streaming or non-streaming response.
       Before any routing, **and only when the current user's config has `livenessToolCall` set**
       (`config_utils.get_liveness_tool_call()` returns non-None), it passes the conversation through
       `strip_machinery_turns()` and then `collapse_duplicate_tool_calls()`. Users without `livenessToolCall`
-      never have their conversations rewritten.
-    * `strip_machinery_turns()`: Removes buried machinery no-op turns from the ingested conversation before anything
-      else sees them. Machinery-injected turns (such as the liveness guard's synthetic tool call, see
-      `Wilmer_Prompt_Flow_Beginning_To_End.md`) must be **one-shot**: the model sees the injection exactly once (as
-      the conversation's trailing exchange on the request immediately following the injection, where it serves as
-      corrective feedback that the previous reply lacked a tool call), and it is stripped from every conversation in
-      which it sits buried, so a small model can never adopt it as a repeatable pattern. The trailing exchange is the
+      skip both filters.
+    * `strip_machinery_turns()`: Filters older exchanges matching a legacy liveness call from the request
+      before routing. It retains the trailing exchange as current feedback. This exchange consists of the
       final assistant tool-call turn plus its following `role: "tool"` results (trailing assistant filler does not
       bury it: either the empty filler appended by `add_missing_assistant` handling or the bare `"Assistant:"`
       content used when `chatCompleteAddUserAssistant` is enabled). A tool call is identified as machinery when its
-      `id` starts with `wilmer_liveness_` (a genuine injection), when its arguments contain the `[Wilmer]` marker
+      `id` starts with `wilmer_liveness_`, when its arguments contain the `[Wilmer]` marker
       substring (which also catches model-emitted imitations of an earlier injection), or when its name and
       arguments exactly equal the user's configured `livenessToolCall` (necessary for Ollama-format frontends,
       whose wire format carries no tool-call id, when the configured arguments lack the marker). Buried matching
@@ -119,11 +116,14 @@ depends on whether the client requests a streaming or non-streaming response.
       conversation contains a run of three or more consecutive exchanges (each an assistant turn making exactly one
       tool call followed by its result) where every call (same function, same arguments) and every
       whitespace-normalized result are identical, the run is collapsed to its first exchange and a note is appended
-      to the kept result stating how many times the call was repeated and that repeating it will not change the
-      outcome. Small models fall into repetition attractors where each visible copy of the exchange reinforces the
-      next repeat, and identical empty results get misread as tool failure; collapsing removes the reinforcement and
-      delivers the corrective inside the tool result, where the model actually reads. Two consecutive repeats (a
-      legitimate retry), multi-call turns, differing arguments, and differing results (polling) are never collapsed.
+      to the kept result with the observed count. The note gives no advice on what to do next.
+      `bookmark_content()` reconstructs the historical wording for memory bookmarks, compactor
+      window sizing and caption keys. It recognizes gateway notes by the `RepeatedToolResult` type.
+      Both OpenAI and Ollama chat accept optional `is_error` (boolean) and `tool_name` (nonblank
+      string) on tool results. Conflicting reports in a group are flagged in XML and prevent
+      caption reuse without the attachment.
+      A pair of exchanges, multi-call turns, differing arguments and results that differ
+      after whitespace normalization remain separate.
     * `check_openwebui_tool_request()`: Called inline by the chat-style handlers (after user context is set) to
       optionally intercept OpenWebUI tool-selection requests. Only active when the current user's
       `interceptOpenWebUIToolRequests` config is `true`. When disabled (the default), tool-selection requests
@@ -166,11 +166,15 @@ depends on whether the client requests a streaming or non-streaming response.
           `finish_reason` ("stop", "length", "tool_calls", ...), not just "stop"; Ollama clients read the stream
           until they see `done: true`, so a stream that ends on a token cap or a tool call must still terminate.
           A `done_reason` field is included on the terminal chunk, mapped to Ollama's vocabulary ("length" stays
-          "length"; everything else maps to "stop").
+          "length", "max_tokens" maps to "length", and other reasons map to "stop").
         * **Ollama tool-call shape**: `build_ollama_chat_chunk()` and `build_ollama_chat_response()` convert tool
-          calls to Ollama's native wire shape via `_convert_tool_calls_to_ollama_format()`: `arguments` as a JSON
+          calls to Ollama's native wire shape via `convert_tool_calls_to_ollama_format()`: `arguments` as a JSON
           object, no OpenAI `id`/`type`/`index` envelope. The conversion is idempotent, so callers may pass either
-          OpenAI-format or already-native calls.
+          OpenAI-format or already-native calls. Missing, empty or whitespace-only argument
+          strings become `{}` for a no-argument call. Malformed nonblank JSON and non-object
+          values such as `null` cause that call to be omitted. A streamed `length` finish withholds buffered Ollama
+          calls and preserves the text and finish reason. A stream that ends without a completion
+          signal also closes without releasing buffered calls.
         * **Models List Methods**: `build_openai_models_response()` and `build_ollama_tags_response()` return lists of
           available workflows from the `_shared` folder. Each workflow is presented in `username:workflow` format,
           allowing front-end applications to select specific workflows via their model dropdown.
@@ -213,8 +217,8 @@ depends on whether the client requests a streaming or non-streaming response.
   requests. Relies on `eventlet` and client disconnection to trigger the `CancellationService`. Streaming responses
   come from `base/base_streaming.py`, configured with the SSE comment heartbeat, the `text/event-stream` mimetype,
   and the `[DONE]` terminator predicate. `CompletionsAPI` and `ChatCompletionsAPI` also honor the
-  `X-Idempotency-Key` header via `_admit_idempotency_key()`: a duplicate in-flight key cancels the orphaned
-  original before serving the new arrival fresh (see section 8).
+  `X-Idempotency-Key` header via `_admit_idempotency_key()`. A duplicate in-flight key in the same scope
+  signals cancellation of the earlier request. The attempts can overlap (see section 8).
 
 #### `impl/ollama_api_handler.py`
 
@@ -456,8 +460,7 @@ Heartbeats differ between API formats:
   NDJSON stream, including strict clients that validate the chunk shape per route.
 - **OpenAI (`text/event-stream`)**: An SSE comment (`:\n\n`). SSE clients ignore comment lines by design.
 
-Both formats cause a TCP write, which is sufficient for disconnect detection: if the client has closed the
-connection, the write will fail and trigger cancellation.
+A failed heartbeat write can trigger cancellation. Buffers and intermediaries can delay detection.
 
 ### Greenlet Lifecycle After Stream Completion
 
@@ -794,10 +797,8 @@ paths explicitly release the gate before invoking the backup. The backup re-acqu
 
 ## 8\. Request Idempotency & Disconnect Propagation
 
-Two related mechanisms keep a single-slot backend from wasting a generation when a client's request dies and it
-retries. Both target the same failure mode: a client opens a streaming `/v1/chat/completions`, the connection
-dies before any response byte arrives, the client retries, and, without protection, Wilmer double-generates
-because the first attempt already forwarded the prompt to the backend LLM.
+A dropped connection can leave a backend working on a request while a client retries. Disconnect detection
+and idempotency keys help limit overlapping work.
 
 ### The pre-response window
 
@@ -805,11 +806,9 @@ A streaming request has a window between "request parsed / prompt forwarded to t
 byte written to the client." Response headers are written lazily by the WSGI server on the first yielded chunk,
 so during this window no HTTP response line has been sent yet. Two things can end a request inside this window:
 
-* **Client disconnect**: the requesting client closes the socket. In Eventlet mode the 1-second heartbeat
-  (`:\n\n` / NDJSON) forces a socket write that fails and raises `GeneratorExit`/`ClientDisconnected`, so the
-  disconnect is detected within one heartbeat interval and cancellation is requested. Cancelling aborts
-  Wilmer's own HTTP connection to the backend (via the `CancellationService` abort callbacks in
-  `base_api_transport`), and llama.cpp-style backends abort generation when their requester disconnects.
+* **Client disconnect**: Eventlet sends a heartbeat at one-second intervals while waiting for output.
+  A failed write can expose a disconnect and trigger cancellation. Detection depends on socket buffering
+  and the WSGI server. A backend may continue generating after Wilmer closes its connection.
 * **Server-side failure**: the backend workflow raises *before* the first chunk (a transient backend error, a
   connection refusal, an exception in an early node). The streaming generator re-raises before yielding, so the
   WSGI server closes the accepted connection with no HTTP response; the client observes a bare "server
@@ -822,58 +821,46 @@ so during this window no HTTP response line has been sent yet. Two things can en
 
 ### Feature 1: disconnect ⇒ cancellation
 
-The rule is *no client connection ⇒ no backend generation*. Mid-stream and pre-response client disconnects both
-request cancellation for the request's `request_id`, which:
+When a stream closes before completion, Wilmer requests cancellation for its `request_id`.
+Abort callbacks close attached backend responses and adapter pools. The workflow also checks cancellation
+at node boundaries. The request semaphore is released when its response iterator closes, and the endpoint
+gate is released during LLM call cleanup. A blocked transport may need to time out first.
 
-* aborts the in-flight backend HTTP call (abort callback closes the `requests.Session`),
-* trips the workflow's per-node cancellation check (`workflows_processor.execute()`), terminating the workflow
-  at the next node boundary, and
-* frees the request's concurrency slot (the `_SemaphoreReleasingIterator` releases when the response iterator
-  is closed) and endpoint gate (`llm_api`'s `finally`).
-
-This is keyless: by the time a client retries, its first attempt's connection is already dead, so the orphan is
-already being cancelled. Non-streaming requests do not have a general mid-call disconnect watcher (the WSGI
-worker is blocked in a synchronous call with no yield point to poll the socket); the idempotency key below is
-what protects the non-streaming retry case.
+Disconnect detection works without a key. A synchronous non-streaming request has no general disconnect
+watcher, so a retry with the same idempotency key can signal cancellation independently.
 
 ### Feature 2: idempotency keys (`X-Idempotency-Key`)
 
 `Middleware/services/idempotency_service.py` provides the `IdempotencyService` singleton, a thread-safe,
-bounded `key -> request_id` registry (with a `request_id -> key` reverse index). It tightens the window from
-"until Wilmer notices the disconnect" to "immediately," and gives a request-correlation id in the logs.
+bounded `key -> request_id` registry (with a `request_id -> key` reverse index). A retry can signal cancellation
+before the original connection's closure is detected. The handler scopes the key by API key hash. Clients without
+an API key share the anonymous scope.
 
 * **Admission** (`_admit_idempotency_key` in `openai_api_handler.py`): the OpenAI chat-completions and legacy
-  completions endpoints read `X-Idempotency-Key` (via `api_helpers.extract_idempotency_key`; case-insensitive,
-  `<= 128` chars, empty/over-long/absent = legacy client) and call `idempotency_service.register(key, request_id)`.
+  completions endpoints read `X-Idempotency-Key` via `api_helpers.extract_idempotency_key` and register
+  the scoped key with the request ID. Header names are case-insensitive. Values are case-sensitive
+  and trimmed. Missing or empty values and values longer than 128 characters skip registration.
   `register` returns any **displaced** in-flight `request_id` that was previously bound to the same key; the
-  endpoint then calls `cancellation_service.request_cancellation(displaced)` to kill the orphan and processes
+  endpoint then calls `cancellation_service.request_cancellation(displaced)` to signal the earlier request and processes
   the new arrival fresh. Streams are never spliced or teed.
-* **Release** is guarded and keyed by `request_id`. It only removes the forward `key -> request_id` binding when
-  it still points at the finishing request, so a displaced original's late teardown clears only its own stale
-  reverse index and leaves the newer request's live binding intact. Release fires from:
+* **Release** is keyed by `request_id`. Registration removes the displaced request's reverse index,
+  so late teardown cannot clear a newer binding. Normal release occurs in two places.
     * the streaming teardown (`backend_reader`'s `finally` in Eventlet mode, the fallback generator's `finally`)
-      so a streaming key is held for the *entire* backend lifetime, including post-returnToUser nodes, and
-      released exactly once at the end;
+      so normal streaming cleanup follows backend work, including nodes after `returnToUser`;
     * the endpoint's `finally` for the non-streaming path (the streaming path sets `handed_to_stream` and skips
       this so it does not release prematurely, since the view returns its `Response` before the stream runs).
   Release is a no-op for a request that never registered (legacy client, or any non-OpenAI endpoint), so
   `base_streaming` can call it unconditionally.
 * **Bounding**: the registry is capped at `MAX_IN_FLIGHT_KEYS` (1024, LRU-evicted) and entries older than
-  `IN_FLIGHT_TTL_SECONDS` (900s) are pruned lazily on the next `register` as a leak backstop. Healthy requests
-  remove their own entry at completion. Keys are process-local; nothing is persisted.
+  `IN_FLIGHT_TTL_SECONDS` (900s) are pruned lazily on the next `register` as a leak backstop. Eviction or expiry can remove a live binding without cancelling the request.
+  The registry is process-local. Use opaque retry keys without private content.
 
-Because a displaced original is cancelled through the *same* `CancellationService` machinery as a disconnect,
-Feature 2 also protects the **non-streaming** retry case for free: the orphaned non-streaming workflow is
-interrupted at its next node boundary even though there is no non-streaming disconnect watcher.
+### Client retry guidance
 
-### Client contract (what the chat UI ships)
-
-* `X-Idempotency-Key: <uuid4>` on every completion request; the **same** value across all retries of one
-  logical request; a fresh value per new logical request.
-* The client only retries when an attempt failed **before a response started** (connect errors and the
-  pre-response disconnect). Once headers/tokens arrive it never retries. So Wilmer never sees a duplicate key
-  for a request whose response already began; a duplicate always means the original's client is gone.
-* Header absence = legacy client; Wilmer behaves exactly as before.
+* Send a fresh `X-Idempotency-Key` for each logical request and reuse it for retries of that request.
+* Retry only if the response has not started. A new request starts a fresh generation. Reusing a key after
+  receiving part of the response can interrupt a valid stream or repeat work.
+* Clients that omit the header do not participate in key-based cancellation.
 
 ### Key Files
 

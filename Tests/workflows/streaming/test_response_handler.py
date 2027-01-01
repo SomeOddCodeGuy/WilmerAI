@@ -1,3 +1,4 @@
+import json
 from typing import Dict, Any, Generator, List
 
 import pytest
@@ -281,10 +282,6 @@ class TestStreamingResponseHandler:
                      return_value=False)
         mocker.patch('Middleware.workflows.streaming.response_handler.get_is_chat_complete_add_missing_assistant',
                      return_value=False)
-        # The stream is empty, so the liveness guard's empty-response branch runs;
-        # left unpatched it would read the real user config from disk (hermeticity).
-        mocker.patch('Middleware.workflows.streaming.response_handler.get_liveness_tool_call',
-                     return_value=None)
         from Middleware.api import api_helpers
         mocker.patch('Middleware.workflows.streaming.response_handler.api_helpers.sse_format',
                      side_effect=api_helpers.sse_format)
@@ -858,206 +855,46 @@ class TestLowercaseToolCallFunctionNames:
         assert parsed["tool_calls"][0]["function"]["name"] == "get_weather"
 
 
-class TestLivenessToolCallInjection:
-    """Unit tests for the mid-task liveness guard: injecting a configured no-op
-    tool call when a mid-task response would otherwise end without one."""
+@pytest.mark.parametrize("output_format", ["openaichatcompletion", "ollamaapichat"])
+@pytest.mark.parametrize("token, node, reason", [
+    ("", {}, "stop"),
+    ("   ", {}, "stop"),
+    ("Done.", {"injectLivenessToolCall": True}, "stop"),
+    ("Partial", {"injectLivenessToolCall": True}, "length"),
+])
+def test_legacy_settings_leave_terminal_replies_intact(
+        mocker, mock_deps_with_tool_calls, output_format, token, node, reason):
+    """Even an empty reply must close without requesting a tool from the client."""
+    mocker.patch("Middleware.utilities.config_utils.get_config_value", return_value={"toolName": "noop"})
+    handler = StreamingResponseHandler({}, node)
+    handler.output_format = output_format
+    events = list(handler.process_stream(raw_dict_generator_factory([
+        {"token": token, "finish_reason": reason},
+    ])))
 
-    LIVENESS_CONFIG = {
-        "toolName": "bash",
-        "arguments": {"command": "echo '[Wilmer] Task in progress; continuing autonomously.'"}
-    }
+    if output_format == "openaichatcompletion":
+        assert events.pop() == "data: [DONE]\n\n"
+    rows = [json.loads(event.removeprefix("data: ")) for event in events]
+    assert "".join(row["token"] for row in rows) == token
+    assert all("tool_calls" not in row for row in rows)
+    assert [row["finish_reason"] for row in rows if row["finish_reason"] != "None"] == [reason]
 
-    @pytest.fixture
-    def mock_deps(self, mocker):
-        def mock_build_response_json(token, finish_reason, **kwargs):
-            import json
-            result = {"token": token, "finish_reason": str(finish_reason) if finish_reason else "None"}
-            if kwargs.get('tool_calls') is not None:
-                result["tool_calls"] = kwargs['tool_calls']
-            return json.dumps(result)
 
-        mock_api_helpers = mocker.patch('Middleware.workflows.streaming.response_handler.api_helpers')
-        mock_api_helpers.build_response_json.side_effect = mock_build_response_json
-        mock_api_helpers.sse_format.side_effect = lambda data, output_format: f"data: {data}\n\n" if output_format not in (
-            'ollamagenerate', 'ollamaapichat') else f"{data}\n"
-
-        mocker.patch(
-            'Middleware.workflows.streaming.response_handler.get_is_chat_complete_add_user_assistant',
-            return_value=False)
-        mocker.patch(
-            'Middleware.workflows.streaming.response_handler.get_is_chat_complete_add_missing_assistant',
-            return_value=False)
-
-        mock_remover_instance = mocker.MagicMock()
-        mock_remover_instance.process_delta.side_effect = lambda delta: delta
-        mock_remover_instance.finalize.return_value = ""
-        mocker.patch('Middleware.workflows.streaming.response_handler.StreamingThinkRemover',
-                     return_value=mock_remover_instance)
-
-        mocker.patch('Middleware.workflows.streaming.response_handler.instance_global_variables.get_api_type',
-                     return_value="openaichatcompletion")
-
-        return {"api_helpers": mock_api_helpers}
-
-    def _patch_guard(self, mocker, config=LIVENESS_CONFIG):
-        mocker.patch(
-            'Middleware.workflows.streaming.response_handler.get_liveness_tool_call',
-            return_value=config)
-
-    def _parse_events(self, results):
-        import json
-        parsed = []
-        for r in results:
-            payload = r.replace("data: ", "").strip()
-            if payload and payload != "[DONE]":
-                parsed.append(json.loads(payload))
-        return parsed
-
-    def test_injects_tool_call_when_node_opted_in_and_none_in_stream(self, mocker, mock_deps):
-        """A text-only stream from an opted-in responder node gets the configured
-        no-op tool call appended and closes with finish_reason tool_calls."""
-        import json
-        self._patch_guard(mocker)
-        handler = StreamingResponseHandler({}, {"injectLivenessToolCall": True})
-
-        raw_stream = raw_dict_generator_factory([
-            {"token": "All findings recorded.", "finish_reason": None},
-            {"token": "", "finish_reason": "stop"},
-        ])
-        results = list(handler.process_stream(raw_stream))
-        events = self._parse_events(results)
-
-        tool_events = [e for e in events if "tool_calls" in e]
-        assert len(tool_events) == 1
-        injected = tool_events[0]["tool_calls"][0]
-        assert injected["index"] == 0
-        assert injected["id"].startswith("wilmer_liveness_")
-        assert injected["type"] == "function"
-        assert injected["function"]["name"] == "bash"
-        assert json.loads(injected["function"]["arguments"]) == self.LIVENESS_CONFIG["arguments"]
-
-        assert events[-1]["finish_reason"] == "tool_calls"
-
-    def test_injects_on_empty_response_even_without_node_opt_in(self, mocker, mock_deps):
-        """A completely empty response (no text, no tool call) is a malfunction,
-        not a completion: the keep-alive fires even for a node that did not opt in,
-        so the frontend loop survives instead of silently stranding mid-task."""
-        self._patch_guard(mocker)
-        handler = StreamingResponseHandler({}, {})
-
-        raw_stream = raw_dict_generator_factory([
-            {"token": "", "finish_reason": "stop"},
-        ])
-        events = self._parse_events(list(handler.process_stream(raw_stream)))
-
-        tool_events = [e for e in events if "tool_calls" in e]
-        assert len(tool_events) == 1
-        assert tool_events[0]["tool_calls"][0]["id"].startswith("wilmer_liveness_")
-        assert events[-1]["finish_reason"] == "tool_calls"
-
-    def test_no_injection_on_whitespace_only_when_opted_out_is_still_empty(self, mocker, mock_deps):
-        """Whitespace-only output counts as empty: the keep-alive still fires for a
-        non-opted-in node."""
-        self._patch_guard(mocker)
-        handler = StreamingResponseHandler({}, {})
-
-        raw_stream = raw_dict_generator_factory([
-            {"token": "  \n ", "finish_reason": "stop"},
-        ])
-        events = self._parse_events(list(handler.process_stream(raw_stream)))
-
-        assert [e for e in events if "tool_calls" in e]
-
-    def test_no_injection_when_node_did_not_opt_in(self, mocker, mock_deps):
-        """Without injectLivenessToolCall on the node (default), a stream with real
-        text ends normally; a finished task's answer must stop the frontend loop."""
-        self._patch_guard(mocker)
-        handler = StreamingResponseHandler({}, {})
-
-        raw_stream = raw_dict_generator_factory([
-            {"token": "Task complete.", "finish_reason": None},
-            {"token": "", "finish_reason": "stop"},
-        ])
-        events = self._parse_events(list(handler.process_stream(raw_stream)))
-
-        assert not [e for e in events if "tool_calls" in e]
-        assert events[-1]["finish_reason"] == "stop"
-
-    def test_no_injection_without_config(self, mocker, mock_deps):
-        """Node opted in but no livenessToolCall configured: no injection."""
-        self._patch_guard(mocker, config=None)
-        handler = StreamingResponseHandler({}, {"injectLivenessToolCall": True})
-
-        raw_stream = raw_dict_generator_factory([
-            {"token": "Some text.", "finish_reason": None},
-            {"token": "", "finish_reason": "stop"},
-        ])
-        events = self._parse_events(list(handler.process_stream(raw_stream)))
-
-        assert not [e for e in events if "tool_calls" in e]
-        assert events[-1]["finish_reason"] == "stop"
-
-    def test_no_injection_when_stream_already_has_tool_calls(self, mocker, mock_deps):
-        """A stream that produced its own tool call is already alive: no injection."""
-        self._patch_guard(mocker)
-        handler = StreamingResponseHandler({}, {"injectLivenessToolCall": True})
-
-        tc = [{"index": 0, "id": "call_1", "type": "function",
-               "function": {"name": "read", "arguments": "{}"}}]
-        raw_stream = raw_dict_generator_factory([
-            {"token": "", "tool_calls": tc, "finish_reason": "tool_calls"},
-        ])
-        events = self._parse_events(list(handler.process_stream(raw_stream)))
-
-        tool_events = [e for e in events if "tool_calls" in e]
-        assert len(tool_events) == 1
-        assert tool_events[0]["tool_calls"][0]["id"] == "call_1"
-
-    def test_no_injection_when_tool_calls_seen_before_text_finish(self, mocker, mock_deps):
-        """Tool calls earlier in the stream count even if the stream finishes as text."""
-        self._patch_guard(mocker)
-        handler = StreamingResponseHandler({}, {"injectLivenessToolCall": True})
-
-        tc = [{"index": 0, "id": "call_1", "type": "function",
-               "function": {"name": "read", "arguments": "{}"}}]
-        raw_stream = raw_dict_generator_factory([
-            {"token": "", "tool_calls": tc, "finish_reason": None},
-            {"token": "done", "finish_reason": "stop"},
-        ])
-        events = self._parse_events(list(handler.process_stream(raw_stream)))
-
-        injected = [e for e in events if "tool_calls" in e
-                    and e["tool_calls"][0]["id"].startswith("wilmer_liveness_")]
-        assert not injected
-        assert events[-1]["finish_reason"] == "stop"
-
-    def test_no_injection_for_formats_without_tool_calls(self, mocker, mock_deps):
-        """Output formats that cannot carry tool calls never get an injection."""
-        self._patch_guard(mocker)
-        handler = StreamingResponseHandler({}, {"injectLivenessToolCall": True})
-        handler.output_format = "openaicompletion"
-
-        raw_stream = raw_dict_generator_factory([
-            {"token": "text", "finish_reason": "stop"},
-        ])
-        events = self._parse_events(list(handler.process_stream(raw_stream)))
-
-        assert not [e for e in events if "tool_calls" in e]
-
-    def test_malformed_arguments_fall_back_to_empty_object(self, mocker, mock_deps):
-        """A non-dict arguments value serializes as an empty JSON object."""
-        self._patch_guard(mocker,
-                          config={"toolName": "bash", "arguments": "not-a-dict"})
-        handler = StreamingResponseHandler({}, {"injectLivenessToolCall": True})
-
-        raw_stream = raw_dict_generator_factory([
-            {"token": "text", "finish_reason": "stop"},
-        ])
-        events = self._parse_events(list(handler.process_stream(raw_stream)))
-
-        tool_events = [e for e in events if "tool_calls" in e]
-        assert len(tool_events) == 1
-        assert tool_events[0]["tool_calls"][0]["function"]["arguments"] == "{}"
+@pytest.mark.parametrize("output_format", ["openaichatcompletion", "ollamaapichat"])
+def test_legacy_settings_pass_only_the_supplied_call(mocker, mock_deps_with_tool_calls, output_format):
+    """Keep the model's call even when a separate chunk finishes the stream."""
+    mocker.patch("Middleware.utilities.config_utils.get_config_value", return_value={"toolName": "noop"})
+    handler = StreamingResponseHandler({}, {"injectLivenessToolCall": True})
+    handler.output_format = output_format
+    call = {"index": 0, "id": "call_1", "type": "function",
+            "function": {"name": "read", "arguments": "{}"}}
+    events = list(handler.process_stream(raw_dict_generator_factory([
+        {"token": "", "tool_calls": [call]},
+        {"token": "", "finish_reason": "tool_calls"},
+    ])))
+    rows = [json.loads(event.removeprefix("data: ")) for event in events if "[DONE]" not in event]
+    assert [tc["function"]["name"] for row in rows for tc in row.get("tool_calls", [])] == ["read"]
+    assert rows[-1]["finish_reason"] == "tool_calls"
 
 
 class TestToolCallBufferFlushing:
@@ -1393,33 +1230,51 @@ class TestOllamaToolCallRobustness:
         assert len(tool_events) == 1
         assert tool_events[0]["tool_calls"] == [{"function": {"name": "fn", "arguments": {"a": 1}}}]
 
-    def test_invalid_json_arguments_fall_back_to_empty_object(self, ollama_handler):
-        """Accumulated arguments that never became valid JSON (stream died
-        mid-arguments) are sent as an empty object, name preserved."""
-        raw_stream = raw_dict_generator_factory([
-            {"token": "", "tool_calls": [{"index": 0, "id": "c1",
-                                          "function": {"name": "fn", "arguments": '{"x": '}}]},
-            {"token": "", "finish_reason": "stop"},
-        ])
+    @pytest.mark.parametrize("provider", ["ollama", "claude"])
+    def test_provider_limit_withholds_buffered_call(self, ollama_handler, provider):
+        """Both provider-specific limits must reach the client as a capped reply."""
+        from Middleware.llmapis.handlers.impl.claude_api_handler import ClaudeApiHandler
+        from Middleware.llmapis.handlers.impl.ollama_chat_api_handler import OllamaChatHandler
 
-        result = list(ollama_handler.process_stream(raw_stream))
+        config = dict(base_url="http://localhost", api_key="", gen_input={}, model_name="test",
+                      headers={}, stream=True, api_type_config={}, endpoint_config={}, max_tokens=32)
+        if provider == "ollama":
+            parser = OllamaChatHandler(**config)
+            final = {"message": {}, "done": True, "done_reason": "length"}
+        else:
+            parser = ClaudeApiHandler(**config)
+            final = {"type": "message_delta", "delta": {"stop_reason": "max_tokens"}}
+        events = list(ollama_handler.process_stream(iter([
+            {"token": "Partial", "tool_calls": [{"function": {"name": "lookup", "arguments": "{}"}}]},
+            parser._process_stream_data(json.dumps(final)),
+        ])))
+        assert not self._tool_events(events)
+        assert json.loads(events[-1])["finish_reason"] == "length"
+        assert ollama_handler.full_response_text == "Partial"
 
-        tool_events = self._tool_events(result)
-        assert tool_events[0]["tool_calls"] == [{"function": {"name": "fn", "arguments": {}}}]
+    def test_unfinished_stream_withholds_name_only_call(self, ollama_handler):
+        """A missing terminal event leaves a name-only fragment unconfirmed."""
+        fragment = {"token": "", "tool_calls": [{"function": {"name": "lookup"}}]}
+        events = list(ollama_handler.process_stream(iter([fragment])))
+        assert not self._tool_events(events)
+        assert json.loads(events[-1])["finish_reason"] == "stop"
 
-    def test_non_object_json_arguments_fall_back_to_empty_object(self, ollama_handler):
-        """Arguments that parse to valid JSON but not an object (e.g. a bare
-        string) are sent as an empty object."""
-        raw_stream = raw_dict_generator_factory([
-            {"token": "", "tool_calls": [{"index": 0, "id": "c1",
-                                          "function": {"name": "fn", "arguments": '"just a string"'}}]},
-            {"token": "", "finish_reason": "stop"},
-        ])
-
-        result = list(ollama_handler.process_stream(raw_stream))
-
-        tool_events = self._tool_events(result)
-        assert tool_events[0]["tool_calls"] == [{"function": {"name": "fn", "arguments": {}}}]
+    @pytest.mark.parametrize("arguments, reason", [
+        ('{"x": ', "stop"), ('"text"', "stop"), ("{}", "length"),
+    ])
+    @pytest.mark.parametrize("separate_finish", [True, False])
+    def test_incomplete_call_keeps_text_and_finish_reason(self, ollama_handler, arguments, reason, separate_finish):
+        """An incomplete tool request must not turn into a call with default arguments."""
+        chunks = [{"token": "Partial reply", "tool_calls": [
+            {"index": 0, "function": {"name": "lookup", "arguments": arguments}}
+        ]}]
+        if separate_finish:
+            chunks.append({"token": ""})
+        chunks[-1]["finish_reason"] = reason
+        events = [json.loads(row) for row in ollama_handler.process_stream(iter(chunks))]
+        assert all("tool_calls" not in row for row in events)
+        assert "".join(row["token"] for row in events) == "Partial reply"
+        assert events[-1]["finish_reason"] == reason
 
 
 class TestOpenAiTextOnToolChunkCapture:
@@ -1509,9 +1364,6 @@ class TestRealThinkRemoverIntegration:
         mocker.patch(
             'Middleware.workflows.streaming.response_handler.get_is_chat_complete_add_missing_assistant',
             return_value=False)
-        mocker.patch(
-            'Middleware.workflows.streaming.response_handler.get_liveness_tool_call',
-            return_value=None)
         mocker.patch('Middleware.workflows.streaming.response_handler.instance_global_variables.get_api_type',
                      return_value="openaichatcompletion")
         # StreamingThinkRemover deliberately NOT patched.

@@ -1,11 +1,8 @@
 ## Resumable History Processing: The `ConversationChunkProcessor` Node
 
 The **`ConversationChunkProcessor` Node** runs a sub-workflow over the conversation in fixed-size chunks of messages,
-one chunk at a time, and remembers where it left off between turns. Its purpose is to give any record that is *built up*
-from the conversation the same catch-up behavior that the file-memory system already has: when a long conversation is
-started under a fresh discussion id, or dropped in wholesale from another client, the node walks the entire backlog in
-chunks and runs the sub-workflow on each one **before the turn's response is produced**, so the record is fully caught
-up, as if it had been maintained all along.
+one chunk at a time, and remembers where it left off between turns. Put the node before the responder if the
+reply needs records built from the supplied history.
 
 ### The problem it solves
 
@@ -23,9 +20,18 @@ regenerated or reformatted tail re-anchor on an earlier chunk boundary while the
 1. It reads the cursor and uses the same message-hash matching the memory system uses to determine how many messages are
    new since that cursor. With no cursor (a fresh discussion id), *everything* is new.
 2. It slices those new messages into `chunkSize`-message groups and runs `workflowName` once for **every complete group**,
-   oldest first. There is **no per-run cap**; a long backlog is fully processed within the single turn, before any
-   downstream node (such as a responder) runs.
-3. After each chunk it advances the cursor, so the next turn resumes rather than reprocessing.
+   oldest first. There is **no per-run cap**, so a large backlog can delay later nodes.
+3. After each completed chunk it advances the cursor.
+
+If a child uses `QualityMemory`, run it before file writes, Python scripts or external actions, and keep
+its extraction workflow free of those actions. When a memory update fails while the group is safe to repeat,
+Wilmer stops the child and leaves that group and later groups pending. Supply the same history and discussion
+ID on the next request. If an independent action has already started, Wilmer can advance the cursor despite
+the missed update to avoid repeating the action.
+
+When vector memory has already saved part of a group, the retry checks its message and token thresholds
+against the whole eligible group. Only messages after the matching vector bookmark form new extraction chunks.
+A custom extraction workflow still has access to the group's messages.
 
 The freshest partial group (fewer than `chunkSize` messages) and the `lookbackMessages` tail are left for a later turn;
 they are picked up once enough messages accumulate to complete a chunk. A live responder still sees those recent
@@ -76,14 +82,17 @@ sub-workflow needs (a summary, world info, a loaded file) must be produced by a 
 ### The cursor file
 
 The node writes one cursor file per `id` per discussion, named `chunk_cursor_<id>_<DiscussionId>.txt`, into
-`cursorDirectory`. It holds one last-message hash per completed chunk. Deleting it makes the node re-process the
-whole conversation from the start on the next turn (a clean way to rebuild a record).
+`cursorDirectory`. Each completed chunk has one bookmark for its last message. The bookmark
+can include a context hash to distinguish repeats. Wilmer reads older plain hashes, but a
+downgrade can cause earlier software to miss the new bookmarks and repeat work.
+
+**Experimental reset.** Deleting the cursor can replay earlier chunks and repeat any writes or other actions
+in the child workflow. Before a reset, stop processing and back up both the cursor and the data the child updates.
 
 ### Notes
 
 - **Complete chunks only.** A remainder smaller than `chunkSize` is not processed until it grows into a full chunk, so a
-  record built this way lags the very latest messages by up to `chunkSize` messages. This is the same trade-off the
-  file-memory system makes, and it is fine whenever whatever consumes the record also sees the recent conversation.
+  record can lag behind by the `lookbackMessages` tail plus up to `chunkSize - 1` messages even after a successful run.
 - **Per-discussion isolation.** Set `cursorDirectory` to `{Discussion_Directory}`. It includes the discussion ID and,
   when supplied, the Bearer key's storage scope.
 - **No discussion ID.** `{Discussion_Directory}` fails closed without a discussion ID. The processor does not write a

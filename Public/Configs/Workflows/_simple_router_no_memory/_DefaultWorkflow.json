@@ -2,11 +2,11 @@
   "RespondingModel": "General-Endpoint",
   "RespondingPreset": "General-Endpoint",
   "RespondingResponseTokenSize": 8000,
-  "MinMessagesToSendRespondingLLM": 10,
-  "MaxTokensToSendRespondingLLM": 15000,
+  "MinMessagesToSendRespondingLLM": 0,
+  "MaxTokensToSendRespondingLLM": 28000,
   "nodes": [
     {
-      "displayOnlyComment": "Default fallback: runs the shared General workflow from _common. Swap workflowName for another _common workflow (e.g. General_CoT, General_With_Vision_DiscussionId) to change behavior.",
+      "displayOnlyComment": "Default fallback: runs the shared General workflow from _common. When switching to a reasoning or vision workflow, also supply its extra scoped_variables in the order used by the matching shared wrapper.",
       "title": "Run General Workflow",
       "type": "CustomWorkflow",
       "workflowName": "General",

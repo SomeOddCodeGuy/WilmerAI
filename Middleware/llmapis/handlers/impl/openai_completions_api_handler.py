@@ -1,8 +1,11 @@
-# In middleware/llmapis/handlers/impl/openai_completions_api_handler.py
+# Middleware/llmapis/handlers/impl/openai_completions_api_handler.py
+"""Translate requests and responses for the OpenAI text completions API."""
+
 import json
 from typing import Dict, Optional, Any, List
 
 from Middleware.llmapis.handlers.base.base_completions_handler import BaseCompletionsHandler
+from Middleware.models.generated_text import CappedText, provider_text
 
 from Middleware.utilities.sensitive_logging_utils import get_sensitive_logger
 
@@ -48,6 +51,7 @@ class OpenAiCompletionsApiHandler(BaseCompletionsHandler):
             prompt (Optional[str]): The latest user prompt to be processed.
             tools (Optional[list]): Ignored for completions APIs.
             tool_choice: Ignored for completions APIs.
+            structured_output_schema (Optional[Dict]): Ignored for completions APIs.
 
         Returns:
             Dict: The JSON payload ready to be sent to the OpenAI Completions API.
@@ -106,14 +110,14 @@ class OpenAiCompletionsApiHandler(BaseCompletionsHandler):
             chunk_data = json.loads(data_str)
             # Use direct access to raise IndexError/KeyError on malformed data
             choice = chunk_data['choices'][0]
-            token = choice.get("text", "")
+            token = provider_text(choice.get("text"))
             finish_reason = choice.get("finish_reason")
             return {'token': token, 'finish_reason': finish_reason}
         except (json.JSONDecodeError, IndexError, KeyError, TypeError, AttributeError):
             # TypeError/AttributeError cover chunks whose JSON parses to a non-dict,
             # or whose 'choices' entries are not dicts; malformed chunks are skipped,
             # not fatal to the stream.
-            logger.warning(f"Could not parse OpenAI Completions stream data string: {data_str}")
+            logger.warning("Could not parse OpenAI Completions stream data string.")
             return None
 
     def _parse_non_stream_response(self, response_json: Dict) -> str:
@@ -127,11 +131,13 @@ class OpenAiCompletionsApiHandler(BaseCompletionsHandler):
             response_json (Dict): The parsed JSON dictionary from the API response.
 
         Returns:
-            str: The extracted text content, or an empty string if not found.
+            str: Text or an empty string, marked as CappedText at an explicit limit.
         """
         try:
-            return response_json['choices'][0]['text'] or ""
-        except (KeyError, IndexError, TypeError):
-            # TypeError covers a non-list 'choices' or a non-dict choice entry.
-            logger.error(f"Could not find text in OpenAI Completions response: {response_json}")
+            choice = response_json['choices'][0]
+            if choice.get('finish_reason') in ('length', 'max_tokens'):
+                return CappedText(provider_text(choice.get('text')))
+            return provider_text(choice['text'])
+        except (KeyError, IndexError, TypeError, AttributeError):
+            logger.error("Could not find text in OpenAI Completions response.")
             return ""

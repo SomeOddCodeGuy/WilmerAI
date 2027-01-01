@@ -2984,7 +2984,8 @@ class TestEstimationLevelScalingOfVariables:
     """The endpoint estimation level scales the TOKEN budgets of the token-based
     conversation variables (estimatedTokensToIncludeInVariable,
     maxEstimatedTokensInVariable), but never the message COUNTS, and only when the
-    clamp is on. Conservative / clamp-off => no change (handoff Q1 + 7.1)."""
+    clamp is on. Conservative mode keeps the multiplier at 1.0. The window
+    can still cap the budget when the clamp is enabled."""
 
     def _stub_selectors(self, mocker, manager):
         """Stub every conversation selector so the test can inspect the budget
@@ -3025,7 +3026,7 @@ class TestEstimationLevelScalingOfVariables:
         mock_extract.assert_called_with(mocker.ANY, 4000, True, None, add_role_tags=False, separator='\n')
 
     def test_conservative_level_leaves_token_budget_raw(self, mocker, mock_context):
-        """Clamp on + conservative (1.0): no change (the default is a true no-op)."""
+        """Conservative scaling leaves a budget that fits the window unchanged."""
         manager = WorkflowVariableManager()
         mock_context.config = {'jinja2': False, 'estimatedTokensToIncludeInVariable': 4000,
                                'clampPromptToContextWindow': True}
@@ -3118,10 +3119,8 @@ class TestFloorYieldsToBudgetWhenClamping:
 
 
 class TestCountVariableTokenAwareness:
-    """Invariant J: the COUNT variables (chat_user_prompt_last_*, *_n_messages) become
-    token-aware when the clamp is on (drop oldest WHOLE messages to fit the endpoint
-    window budget OR the count, whichever is hit first), and select exactly N when the
-    clamp is off / conservative. The conversation is trimmed; the authored prompt never."""
+    """With the clamp enabled, count-based variables also respect the conversation
+    budget. Trimming removes whole older messages and preserves the authored prompt."""
 
     def _chat_handler(self):
         handler = MagicMock()
@@ -3219,8 +3218,7 @@ class TestTokenVariableWindowCap:
     """Adversarial tests: the token-budget variables (estimatedTokensToIncludeInVariable,
     maxEstimatedTokensInVariable) are capped at the node's window budget when the clamp
     is on: scaled THEN capped, gated on the clamp, never touching counts, the window
-    value, or the authored prompt. budget = (window - response)*level - headroom(512).
-    These exist to catch a regression before a user does."""
+    value, or the authored prompt. budget = (window - response)*level - headroom(512)."""
 
     # window 65536, response 20000, conservative => (65536-20000) - 512 = 45024
     BUDGET = 45024
@@ -3255,7 +3253,6 @@ class TestTokenVariableWindowCap:
         manager.generate_variables(mock_context)
         return est, combo
 
-    # --- the headline case the user asked about ---
     def test_huge_estimated_ceiling_capped_to_window(self, mocker, mock_context):
         est, _ = self._run(mocker, mock_context, config={'estimatedTokensToIncludeInVariable': 100000})
         assert est.call_args[0][1] == self.BUDGET
@@ -3289,7 +3286,6 @@ class TestTokenVariableWindowCap:
 
     # --- scaled THEN capped: the order matters ---
     def test_conservative_clamp_on_still_caps(self, mocker, mock_context):
-        # The exact behavior the user expected: conservative + clamp on STILL caps 100k -> 45024.
         est, _ = self._run(mocker, mock_context,
                           config={'estimatedTokensToIncludeInVariable': 100000}, level='conservative')
         assert est.call_args[0][1] == self.BUDGET
@@ -3318,13 +3314,11 @@ class TestTokenVariableWindowCap:
                           clamp=False)
         assert est.call_args[0][1] == 1234
 
-    # --- the cap tracks the response budget (Q3 basis) ---
     def test_larger_response_budget_tightens_cap(self, mocker, mock_context):
         est, _ = self._run(mocker, mock_context, config={'estimatedTokensToIncludeInVariable': 100000},
                           window=65536, n_predict=40000)
         assert est.call_args[0][1] == (65536 - 40000) - 512  # 25024
 
-    # --- counts are sacred (never scaled, never capped) ---
     def test_absurd_min_messages_passes_through_untouched(self, mocker, mock_context):
         _, combo = self._run(mocker, mock_context,
                              config={'maxEstimatedTokensInVariable': 100000, 'minMessagesInVariable': 9999})

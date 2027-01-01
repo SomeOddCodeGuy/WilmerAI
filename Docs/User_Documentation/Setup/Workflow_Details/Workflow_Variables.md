@@ -74,9 +74,13 @@ You **CAN** use variables in fields that are treated as content for the node to 
 * No: Any variable that depends on the output of another node
 
 **Example of CORRECT usage:**
+
+With the `_example_users` endpoint collection selected, pass `Worker-Endpoint` as the first scoped input
+to use its embedded sampler settings.
+
 ```json
 {
-  "coding_endpoint": "Creative-Fast-Endpoint",
+  "coding_endpoint": "Worker-Endpoint",
   "nodes": [{
     "type": "Standard",
     "endpointName": "{coding_endpoint}",
@@ -116,17 +120,19 @@ key that is not `"nodes"` will automatically become an available variable for us
 
 **Correct Example `my_workflow.json`:**
 
-Partial workflow example: supply any omitted `endpointName` and `preset` fields for LLM nodes before running it.
+This example uses the `_example_users` endpoint collection. Configure `Responder-Endpoint` or substitute your
+own endpoint and preset.
 
 ```json
 {
-  "shared_persona": "You are a witty AI assistant who loves puns.",
+  "shared_instructions": "Summarize the request in one sentence.",
   "nodes": [
     {
       "title": "Respond to User",
       "type": "Standard",
-      "endpointName": "Creative-Fast-Endpoint",
-      "systemPrompt": "{shared_persona}",
+      "endpointName": "Responder-Endpoint",
+      "preset": "Responder-Endpoint",
+      "systemPrompt": "{shared_instructions}",
       "prompt": "{chat_user_prompt_last_one}",
       "returnToUser": true
     }
@@ -154,6 +160,94 @@ The following reference covers workflow variables and placeholders. Variable gen
 
 #### Conversation History Variables
 
+##### Conversation XML and tool results
+
+Use this fragment in a Standard node to label speakers and distinguish tool outputs from dialogue.
+Keep the node's endpoint and preset. The shared General and Task examples use this layout.
+
+```json
+{
+  "toolHistoryMode": "variables",
+  "serializeConversation": true,
+  "toolHistoryWindow": {"mode": "last_n_user_messages", "count": 2},
+  "maxEstimatedToolHistoryTokens": 16000,
+  "systemPrompt": "Follow the frontend instructions.\n<front_end_system_prompt>\n{chat_system_prompt}\n</front_end_system_prompt>",
+  "prompt": "<tool_results>\n{tool_call_results}\n</tool_results>\n\n{chat_user_prompt_conversation}"
+}
+```
+
+With `jinja2` enabled, use `{{ chat_system_prompt }}` in `systemPrompt` and
+`{{ tool_call_results }}` and `{{ chat_user_prompt_conversation }}` in `prompt`.
+Wilmer supplies the conversation tags. For example, the end of the prompt might read
+
+```text
+<conversation>
+  <message role="assistant" speaker="Guide">Ready.</message>
+  <message role="user" speaker="User">Compare A &amp; B.</message>
+</conversation>
+
+<next_speaker>Guide</next_speaker>
+```
+
+The speaker comes from the message name or its role. When `chatCompleteAddUserAssistant` is
+enabled in the user configuration, the chat adapter can also add literal `User:` and
+`Assistant:` prefixes to the message text. The next speaker is the last named assistant,
+even if that turn was trimmed, or `Assistant` when none was named. A final assistant cue such as
+`Guide:` can appear on a separate line after the hint. It does not override the name in the hint.
+Leading system instructions belong in the system prompt. Injected image descriptions appear as
+`<attached_image_description>`. They follow their source without taking another message slot.
+Descriptions of images in tool results travel with the result and are omitted with it.
+
+A marker such as `result: tool_1` refers to a record in `{tool_call_results}`. The record carries
+the tool name, call ID, arguments and available outputs. Check for missing, unmatched or failed
+results before relying on them. A request to call a tool does not establish that it succeeded.
+The frontend controls execution. This format does not also append the native tool exchange.
+
+OpenAI and Ollama chat accept `is_error` (boolean) and `tool_name` (nonblank string) on
+`role: "tool"` messages. A matching ID can carry a different `reported_tool`. Without an ID,
+the name must identify a single call in the immediately preceding call group. Hiding a system
+message or trimming a duplicate call does not establish a match.
+
+Keep both history variables together and unconditional. For Jinja, Wilmer checks references
+in the template before rendering. A conditional that skips `tool_call_results` can reserve
+space for records and leave links to missing results.
+
+The window counts user turns, including the latest one. It defaults to one. To omit tool records,
+set `"count": 0` inside `toolHistoryWindow` or set `maxEstimatedToolHistoryTokens` to zero.
+Use literal integers for these settings. The optional `maxMessagesInConversation` limit on source
+positions takes a positive integer. Selection also uses the node's message minimum and estimated
+token budget. Wilmer keeps the latest user request even when it alone exceeds the estimate.
+Allow space for instructions, attachments and model-specific formatting. A model can still
+reject a long prompt.
+
+##### Shared workflow budgets
+
+The six `chat-ui` profiles assume a 65,536-token context window. Each General and Task prompt allows
+up to 16,000 estimated tokens for tool records from the latest two user turns. The dialogue
+minimum is zero. Wilmer keeps the latest user request and adds older messages that fit.
+
+| Route | Dialogue estimate | Prior reasoning passed to the responder | Maximum output |
+|---|---:|---:|---:|
+| General, Fast or Task | 28,000 | 0 | 8,000 |
+| Native reasoning | 24,000 | 0 | 12,000 |
+| Manual reasoning | 16,000 | 12,000 | 8,000 |
+| Manual reasoning V2 | 20,000 | 8,096 | 8,000 |
+
+For native reasoning, the 8,000-token thinking allowance is part of the output limit when the
+model template honors it. For manual reasoning, the first call uses the same dialogue and tool
+limits as the responder. Its output becomes the responder's reasoning input. A separate vision
+call can produce up to 6,000 tokens per image. Captions count toward the dialogue allowance for
+ordinary messages and the tool allowance for tool results.
+
+For example, a V2 responder can use 20,000 dialogue tokens, 16,000 tool tokens, 8,096 reasoning
+tokens and 8,000 output tokens. That leaves 13,440 tokens for system instructions, tool definitions,
+formatting, images and estimation error. Large requests can still exceed the model's window.
+
+To adjust these amounts, edit the route's `_DefaultWorkflow.json` under `Public/Configs/Workflows/_shared*`.
+The tool limit is set on each receiving node in `_common`.
+
+##### Plain and templated history
+
 * **`{chat_user_prompt_last_one}`**: The raw text of the last message in the conversation.
 * **`{chat_user_prompt_last_two}`**: Raw text of the last 2 turns.
 * **`{chat_user_prompt_last_three}`**: Raw text of the last 3 turns.
@@ -162,7 +256,7 @@ The following reference covers workflow variables and placeholders. Variable gen
 * **`{chat_user_prompt_last_ten}`**: Raw text of the last 10 turns.
 * **`{chat_user_prompt_last_twenty}`**: Raw text of the last 20 turns.
 
-**Formatting options for `chat_user_prompt_*` variables:** By default, messages in these variables are joined with a
+**Formatting options for plain history variables:** By default, messages in these variables are joined with a
 single newline. Two optional settings alter this behavior:
 
 * **Node-level `addUserAssistantTags`** (boolean, default `false`): When `true`, each message is prefixed with its
@@ -172,7 +266,7 @@ single newline. Two optional settings alter this behavior:
 * **User-level `separateConversationInVariables`** (boolean, default `false`) and
   **`conversationSeparationDelimiter`** (string, default `"\n"`): When `separateConversationInVariables` is `true`,
   the delimiter specified in `conversationSeparationDelimiter` is used between messages instead of the default newline.
-  These are set in the user config and apply globally to all nodes. See the
+  These user settings apply to plain history across nodes. See the
   [User Config](../Configuration_Files/User.md) documentation for details.
 
 Both options can be combined. For example, with `addUserAssistantTags` set to `true` and a delimiter of
@@ -189,7 +283,7 @@ Both options can be combined. For example, with `addUserAssistantTags` set to `t
 Setting the node-level property **`includeToolCallsInConversation`** to `true` injects a text summary of each tool
 call into the message content, formatted as `[Tool Call: {name}] {summary}`. Tool result messages (`role: "tool"`)
 are likewise labeled `[Tool Result: {name}] {content}`, with the name resolved from the matching tool call's id.
-This allows downstream prompts to see what tools were invoked without the full tool output. See the
+The label supplements the tool output. See the
 [Standard Node](Nodes/Standard_Conversational.md) documentation for details.
 
 * **`{chat_user_prompt_n_messages}`**: Raw text of the last N messages, where N is set by the node property
@@ -236,14 +330,14 @@ This allows downstream prompts to see what tools were invoked without the full t
 
 #### Date & Time Variables
 
-* **`{todays_date_pretty}`**: e.g., "August 30, 2025"
-* **`{todays_date_iso}`**: e.g., "2025-08-30"
-* **`{YYYY_MM_DD}`**: e.g., "2025_08_30" (underscore-separated format, useful for filenames)
+* **`{todays_date_pretty}`**: e.g., "January 01, 2026"
+* **`{todays_date_iso}`**: e.g., "2026-01-01"
+* **`{YYYY_MM_DD}`**: e.g., "2026_01_01" (underscore-separated format, useful for filenames)
 * **`{current_time_12h}`**: e.g., "8:00 PM"
 * **`{current_time_24h}`**: e.g., "20:00"
-* **`{current_month_full}`**: e.g., "August"
-* **`{current_day_of_week}`**: e.g., "Saturday"
-* **`{current_day_of_month}`**: e.g., "30"
+* **`{current_month_full}`**: e.g., "January"
+* **`{current_day_of_week}`**: e.g., "Thursday"
+* **`{current_day_of_month}`**: e.g., "01"
 
 #### Context & Memory Variables
 
@@ -271,7 +365,10 @@ by WilmerAI's built-in memories.
 }
 ```
 
-**Example: Daily Logs**
+**Experimental file writes.** The following examples overwrite the same plaintext files on each run that
+day. Back up existing data first. For an ongoing log, see the [append mode](Nodes/SaveCustomFile.md).
+
+**Example: Daily report**
 
 ```json
 {

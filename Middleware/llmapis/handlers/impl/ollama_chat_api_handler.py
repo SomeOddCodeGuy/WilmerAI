@@ -1,10 +1,13 @@
-# middleware/llmapis/handlers/impl/ollama_chat_api_handler.py
+# Middleware/llmapis/handlers/impl/ollama_chat_api_handler.py
+"""Translate Ollama chat requests, responses and streamed tool calls."""
+
 import json
 import logging
 import uuid
 from typing import Dict, List, Optional, Any, Union
 
 from Middleware.llmapis.handlers.base.base_chat_completions_handler import BaseChatCompletionsHandler
+from Middleware.models.generated_text import CappedText, provider_text
 from Middleware.utilities.sensitive_logging_utils import sensitive_log_lazy, log_prompt_content
 from Middleware.utilities.text_utils import return_brackets, strip_data_uri_prefix
 
@@ -24,8 +27,7 @@ class OllamaChatHandler(BaseChatCompletionsHandler):
     streaming format.
 
     This handler also supports multimodal conversations including images.
-    When image messages are present, they are extracted and attached to the
-    last user message under the `images` key as required by the Ollama API.
+    Images stay on their respective user messages under the `images` key.
     """
 
     @property
@@ -66,7 +68,8 @@ class OllamaChatHandler(BaseChatCompletionsHandler):
             system_prompt (Optional[str]): A system-level instruction for the LLM.
             prompt (Optional[str]): The latest user prompt to be processed.
             tools (Optional[list]): Tool definitions in OpenAI format (Ollama uses the same format).
-            tool_choice: Ignored; Ollama does not support tool_choice.
+            tool_choice: "none" omits tools. Ollama receives no tool_choice field.
+            structured_output_schema (Optional[Dict]): Optional response schema for compatible endpoints.
 
         Returns:
             Dict: The JSON payload ready to be sent to the Ollama API.
@@ -96,7 +99,7 @@ class OllamaChatHandler(BaseChatCompletionsHandler):
         if not self.stream:
             payload["stream"] = False
 
-        if tools:
+        if tools and tool_choice != "none":
             payload["tools"] = tools
         self._attach_structured_output(payload, structured_output_schema)
 
@@ -164,7 +167,7 @@ class OllamaChatHandler(BaseChatCompletionsHandler):
             prompt (Optional[str]): The latest user prompt.
 
         Returns:
-            List[Dict[str, Any]]: The formatted list of messages, where the last
+            List[Dict[str, Any]]: The formatted list of messages, where each
             user message may contain an `images` key with a list of image data.
         """
         if conversation is None:
@@ -220,12 +223,12 @@ class OllamaChatHandler(BaseChatCompletionsHandler):
 
             chunk_data = json.loads(data_str)
             message = chunk_data.get("message", {})
-            token = message.get("content", "")
-
             is_done = chunk_data.get("done", False)
-            finish_reason = "stop" if is_done else None
+            if chunk_data.get("done_reason") in ("length", "max_tokens"):
+                token = message.get("content", "") if isinstance(message, dict) else ""
+                return {"token": provider_text(token), "finish_reason": "length"}
 
-            result = {'token': token, 'finish_reason': finish_reason}
+            result = {'token': provider_text(message.get("content")), 'finish_reason': "stop" if is_done else None}
             tool_calls_data = message.get("tool_calls")
             if tool_calls_data:
                 offset = getattr(self, "_stream_tool_call_index_offset", 0)
@@ -238,7 +241,7 @@ class OllamaChatHandler(BaseChatCompletionsHandler):
             # TypeError/AttributeError cover chunks whose JSON parses to a non-dict,
             # or malformed message/tool_calls entries; malformed chunks are skipped,
             # not fatal to the stream.
-            logger.warning(f"Could not parse Ollama stream data string: {data_str}")
+            logger.warning("Could not parse Ollama stream data string.")
             return None
 
     def _parse_non_stream_response(self, response_json: Dict) -> Union[str, Dict[str, Any]]:
@@ -246,8 +249,8 @@ class OllamaChatHandler(BaseChatCompletionsHandler):
         Extracts the generated text from a non-streaming Ollama API response.
 
         This method navigates the JSON structure of a complete Ollama response
-        to find and return the main message content. When tool calls are present,
-        converts them to OpenAI format and returns a dictionary.
+        to find and return the main message content. Convert tool calls to
+        OpenAI format unless the response hit the token limit.
 
         Args:
             response_json (Dict): The parsed JSON dictionary from the API response.
@@ -255,11 +258,14 @@ class OllamaChatHandler(BaseChatCompletionsHandler):
         Returns:
             Union[str, Dict[str, Any]]: The extracted text content, a dictionary
             with 'content', 'tool_calls', and 'finish_reason' keys when tool calls
-            are present, or an empty string if not found.
+            are returned, or an empty string if no content is available. An explicit
+            output limit returns CappedText, even without usable text.
         """
         try:
-            message = response_json['message']
-            content = message.get('content') or ""
+            message = response_json.get('message')
+            content = provider_text(message.get('content')) if isinstance(message, dict) else ""
+            if response_json.get('done_reason') in ('length', 'max_tokens'):
+                return CappedText(content)
             tool_calls_data = message.get('tool_calls')
             if tool_calls_data:
                 return {
@@ -271,5 +277,5 @@ class OllamaChatHandler(BaseChatCompletionsHandler):
         except (KeyError, TypeError, AttributeError):
             # AttributeError covers a non-dict 'message' value; nothing in the try
             # block indexes by position, so IndexError was unreachable.
-            logger.error(f"Could not find content in Ollama response: {response_json}")
+            logger.error("Could not find content in Ollama response.")
             return ""

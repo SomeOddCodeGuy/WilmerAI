@@ -33,7 +33,7 @@ The node executes with the following priority:
 1. **Conditional Match**: The node resolves the value of `conditionalKey`. It then performs a **case-insensitive**
    search for that value as a key within the `conditionalWorkflows` map. For example, if `{agent1Output}` resolves to
    `"python"`, `"Python"`, or `"PYTHON"`, it will correctly match the `"Python"` key and select the corresponding
-   workflow.
+   workflow. A missing, null or blank workflow name counts as no match.
 
 2. **Default Content Fallback**: If no direct match is found, the node checks if the
    `UseDefaultContentInsteadOfWorkflow` property is present and not null. If it is, the system will resolve any
@@ -44,9 +44,9 @@ The node executes with the following priority:
    the node will then look for and execute the workflow specified under the `"Default"` key in the
    `conditionalWorkflows` map.
 
-4. **No Fallback Defined (Error)**: If no match is found and neither `UseDefaultContentInsteadOfWorkflow` nor a
-   `"Default"` key in `conditionalWorkflows` is provided, the node will error at runtime. You must always include at
-   least one fallback. If you want unmatched values to be a no-op, set `"UseDefaultContentInsteadOfWorkflow": ""`.
+4. **No Fallback Defined (Error)**: An unmatched route needs either non-null `UseDefaultContentInsteadOfWorkflow`
+   or a nonblank `"Default"` workflow name. Without a fallback, the node reports a configuration error before
+   loading a child workflow. To make unmatched values a no-op, set `"UseDefaultContentInsteadOfWorkflow": ""`.
 
 5. **Route Override Key Casing**: Keys in the `routeOverrides` map are matched **case-insensitively** (the same way
    `conditionalWorkflows` keys are matched), so capitalization does not matter. A resolved `conditionalKey` value of

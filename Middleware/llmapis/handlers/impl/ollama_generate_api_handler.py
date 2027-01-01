@@ -1,9 +1,12 @@
-# middleware/llmapis/handlers/impl/ollama_generate_api_handler.py
+# Middleware/llmapis/handlers/impl/ollama_generate_api_handler.py
+"""Translate requests and responses for the Ollama generate API."""
+
 import json
 import logging
 from typing import Dict, Optional, Any, List
 
 from Middleware.llmapis.handlers.base.base_completions_handler import BaseCompletionsHandler
+from Middleware.models.generated_text import CappedText, provider_text
 from Middleware.utilities.sensitive_logging_utils import sensitive_log
 
 from Middleware.utilities.sensitive_logging_utils import get_sensitive_logger
@@ -38,19 +41,20 @@ class OllamaGenerateApiHandler(BaseCompletionsHandler):
         Prepares the Ollama-specific payload for the /api/generate request.
 
         This method overrides the base implementation to structure the payload
-        as required by the Ollama API. It combines the conversation history into
-        a single prompt string and moves generation parameters into a nested
+        as required by the Ollama API. It combines the system and user prompts
+        into a single string and moves generation parameters into a nested
         'options' dictionary.
 
         The /api/generate endpoint does not support tool definitions; tools and
         tool_choice are accepted for interface compatibility but silently ignored.
 
         Args:
-            conversation (Optional[List[Dict[str, str]]]): The history of the conversation.
+            conversation (Optional[List[Dict[str, str]]]): Unused by this handler.
             system_prompt (Optional[str]): A system-level instruction for the LLM.
             prompt (Optional[str]): The latest user prompt to be processed.
             tools (Optional[list]): Ignored for generate APIs.
             tool_choice: Ignored for generate APIs.
+            structured_output_schema (Optional[Dict]): Ignored for generate APIs.
 
         Returns:
             Dict: The JSON payload ready to be sent to the Ollama API.
@@ -116,13 +120,15 @@ class OllamaGenerateApiHandler(BaseCompletionsHandler):
             if not data_str:
                 return None
             chunk_data = json.loads(data_str)
-            token = chunk_data.get("response", "")
+            token = provider_text(chunk_data.get("response"))
             finish_reason = "stop" if chunk_data.get("done") else None
+            if chunk_data.get("done_reason") in ("length", "max_tokens"):
+                finish_reason = "length"
             return {'token': token, 'finish_reason': finish_reason}
         except (json.JSONDecodeError, AttributeError):
             # AttributeError covers a line whose JSON parses to a non-dict;
             # malformed chunks are skipped, not fatal to the stream.
-            logger.warning(f"Could not parse Ollama stream data string: {data_str}")
+            logger.warning("Could not parse Ollama stream data string.")
             return None
 
     def _parse_non_stream_response(self, response_json: Dict) -> str:
@@ -136,10 +142,12 @@ class OllamaGenerateApiHandler(BaseCompletionsHandler):
             response_json (Dict): The parsed JSON dictionary from the API response.
 
         Returns:
-            str: The extracted text content, or an empty string if not found.
+            str: Text or an empty string, marked as CappedText at an explicit limit.
         """
         response_text = response_json.get('response')
+        if response_json.get('done_reason') in ('length', 'max_tokens'):
+            return CappedText(provider_text(response_text))
         if response_text is None:
-            logger.error(f"Could not find 'response' key in Ollama generate response: {response_json}")
+            logger.error("Could not find 'response' key in Ollama generate response.")
             return ""
-        return response_text
+        return provider_text(response_text)

@@ -2,8 +2,8 @@
   "RespondingModel": "General-Endpoint",
   "RespondingPreset": "General-Endpoint",
   "RespondingResponseTokenSize": 8000,
-  "MinMessagesToSendRespondingLLM": 10,
-  "MaxTokensToSendRespondingLLM": 15000,
+  "MinMessagesToSendRespondingLLM": 0,
+  "MaxTokensToSendRespondingLLM": 28000,
   "nodes": [
     {
       "displayOnlyComment": "Meant for your best general llm.",

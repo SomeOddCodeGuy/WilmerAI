@@ -30,6 +30,20 @@ def multi_user_mode():
     instance_global_variables.clear_workflow_override()
 
 
+def test_duplicate_request_logs_request_ids_without_the_client_key(mocker):
+    from Middleware.api.handlers.impl.openai_api_handler import _admit_idempotency_key
+
+    mocker.patch(f"{_HANDLER}.api_helpers.extract_idempotency_key", return_value="client-marker")
+    mocker.patch(f"{_HANDLER}.idempotency_service.register", return_value="previous")
+    cancel = mocker.patch(f"{_HANDLER}.cancellation_service.request_cancellation")
+    info = mocker.patch(f"{_HANDLER}.logger.info")
+
+    assert _admit_idempotency_key("current", None) == "client-marker"
+    cancel.assert_called_once_with("previous")
+    assert "client-marker" not in str(info.call_args_list)
+    assert "previous" in str(info.call_args_list) and "current" in str(info.call_args_list)
+
+
 def test_get_models(client, mocker):
     """Tests the /v1/models endpoint."""
     mock_builder = mocker.patch('Middleware.api.handlers.impl.openai_api_handler.response_builder')
@@ -446,17 +460,10 @@ def test_completions_streaming_runs_post_return_nodes_after_done(client, mocker)
 
 
 def test_eventlet_path_runs_post_return_nodes_to_completion(app, mocker):
-    """Direct test of the Eventlet streaming path (ISS-035 + ISS-026).
+    """The Eventlet reader must finish post-response work after [DONE].
 
-    The Flask test harness never monkey-patches eventlet, so the shared eventlet streamer
-    is otherwise unexercised. We call it directly with this handler's config and let the hub run.
-
-    The generator sleeps between the [DONE] terminator and a post-return chunk so the
-    client-facing generator returns (running its `finally`) *first*. With the ISS-026 fix the
-    generator does not send `stop_signal` on natural completion, so the reader keeps draining
-    and the post-return node runs to completion. Under the old behavior the `finally` would have
-    signaled stop, the reader would `break` on the next chunk, and the post-return node would
-    never execute (`executed` would stay empty), so this test distinguishes the fix.
+    The delay lets the client-facing generator finish first. Normal completion
+    must leave the reader running so it can process the remaining workflow nodes.
     """
     eventlet = pytest.importorskip("eventlet")
     from Middleware.api.handlers.base import base_streaming

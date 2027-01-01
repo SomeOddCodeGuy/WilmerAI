@@ -1,4 +1,5 @@
 # Middleware/api/handlers/impl/openai_api_handler.py
+"""Handle OpenAI-compatible model listings and completion requests."""
 
 import json
 import logging
@@ -15,6 +16,7 @@ from Middleware.api.handlers.base import base_streaming
 from Middleware.api.handlers.base.base_api_handler import BaseApiHandler
 from Middleware.api.workflow_gateway import handle_user_prompt, _sanitize_log_data, check_openwebui_tool_request
 from Middleware.common import instance_global_variables
+from Middleware.models.conversation_message import ToolResultMessage
 from Middleware.services.cancellation_service import cancellation_service
 from Middleware.services.idempotency_service import idempotency_service
 from Middleware.services.response_builder_service import ResponseBuilderService
@@ -83,20 +85,14 @@ def _handle_streaming_request(request_id: str, messages: List[Dict], stream: boo
 
 def _admit_idempotency_key(request_id: str, api_key: Optional[str]) -> Optional[str]:
     """
-    Registers this request under its client idempotency key and cancels any
-    still-in-flight original that reused the same key.
+    Register a request and signal cancellation of an earlier attempt with the same key.
 
-    The chat client sends the same ``X-Idempotency-Key`` across every retry of
-    one logical request, and only retries after an attempt failed before its
-    response began. So when the incoming key is already bound to an in-flight
-    request, that original's client is gone by definition: its downstream work
-    is cancelled immediately (rather than waiting for the streaming layer to
-    notice the dead socket) and the new arrival is served fresh.
+    Clients should reuse a key only for retries before a response starts. A
+    matching key does not prove the first connection has closed. The new
+    request starts fresh and may overlap a backend call still winding down.
 
-    Registry entries are scoped per client API key (by hash, never the raw
-    key) so two independent clients that happen to reuse the same idempotency
-    key value cannot cancel each other's requests. Clients that send no API
-    key share a single anonymous scope.
+    Clients using the same API key share a registry scope identified by its
+    hash. Clients without an API key share the anonymous scope.
 
     Args:
         request_id (str): The unique identifier generated for this request.
@@ -112,12 +108,10 @@ def _admit_idempotency_key(request_id: str, api_key: Optional[str]) -> Optional[
         return None
 
     scope = get_api_key_hash_if_available(api_key) or "anon"
-    logger.info(f"Request {request_id} admitted with idempotency key {idempotency_key}")
+    logger.info("Request %s admitted with an idempotency key.", request_id)
     displaced = idempotency_service.register(f"{scope}:{idempotency_key}", request_id)
     if displaced:
-        logger.info(
-            f"Idempotency key {idempotency_key} was already in flight as request {displaced}; "
-            f"cancelling the orphan and serving {request_id} fresh.")
+        logger.info("Request %s supersedes in-flight request %s.", request_id, displaced)
         cancellation_service.request_cancellation(displaced)
     return idempotency_key
 
@@ -346,6 +340,8 @@ class ChatCompletionsAPI(MethodView):
                     msg["tool_call_id"] = message["tool_call_id"]
                 if "name" in message:
                     msg["name"] = message["name"]
+                if role == "tool" and ("is_error" in message or "tool_name" in message):
+                    msg = ToolResultMessage(msg, is_error=message.get("is_error"), tool_name=message.get("tool_name"))
                 transformed_messages.append(msg)
 
             if add_missing_assistant:

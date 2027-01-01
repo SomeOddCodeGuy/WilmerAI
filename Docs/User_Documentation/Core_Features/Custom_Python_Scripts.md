@@ -36,13 +36,17 @@ requires specifying the script's location and any arguments to be passed to it.
 * `"module_path"`: **(String, Required)** The file path to the target `.py` script on the machine where the
   WilmerAI server is running. May be absolute, or relative; a relative path is resolved against the current
   working directory first and, when not found there, against the WilmerAI install root (so repo-relative paths
-  like `"Public/workflow_python_scripts/_isevendays_mcp_scripts/ensure_system_prompt.py"` are portable).
+  like `"Docs/Custom_Python_Node_Example_Script/MyTestModule.py"` are portable).
 * `"args"`: **(Array, Optional)** A list of positional arguments that will be passed to the script's entry point
   function. The values in this array support WilmerAI variables, which are resolved before execution.
 * `"kwargs"`: **(Object, Optional)** A key-value object of keyword arguments to be passed to the script's entry point
   function. The values in this object also support WilmerAI variables.
 
 ### **Example Configuration**
+
+> **Experimental file write.** The script runs with Wilmer's permissions and creates a plaintext file.
+> Choose a disposable destination under your control and back up existing data first. If the target already
+> exists, the example refuses to overwrite it. Keep the script path and destination under your control.
 
 Partial workflow example: supply any omitted `endpointName` and `preset` fields for LLM nodes before running it.
 
@@ -125,19 +129,18 @@ def Invoke(*args, **kwargs):
         full_path = os.path.join(save_path, file_name)
         os.makedirs(save_path, exist_ok=True)  # Ensure the directory exists
 
-        with open(full_path, "w", encoding="utf-8") as f:
+        with open(full_path, "x", encoding="utf-8") as f:
             f.write(content_to_write)
 
-        logger.info(f"Successfully wrote content to {full_path}")
-
-        # 3. Return a string result
-        return f"Successfully wrote content to {full_path}"
+        return "Summary saved."
 
     except IndexError:
         return "Error: Expected at least one positional argument containing the content to write."
-    except Exception as e:
-        logger.error(f"An unexpected error occurred in the Python module: {e}")
-        return f"Error: An unexpected error occurred: {str(e)}"
+    except FileExistsError:
+        return "File already exists. Choose another filename."
+    except OSError:
+        logger.error("Could not write the summary.")
+        return "Could not save the complete summary."
 ```
 
 -----

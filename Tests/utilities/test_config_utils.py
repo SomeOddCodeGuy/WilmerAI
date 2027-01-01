@@ -16,8 +16,6 @@ from Middleware.utilities.config_utils import (
 # Names that must never be allowed to index a file inside Public/Configs:
 # traversal, nested paths (POSIX and Windows separators), a Windows drive
 # colon, the current/parent directory, the empty string, and non-str input.
-# Shared by the traversal-gate tests (merged in from the former
-# test_config_utils_hardening.py) and the workflow-folder traversal tests.
 UNSAFE_CONFIG_NAMES = [
     '../evil',
     'a/b',
@@ -36,6 +34,13 @@ SAFE_CONFIG_NAMES = [
     'name.with.dots',
     'UPPERCASE',
 ]
+
+
+def _mock_discussion_storage(mocker, *, folder=None, flat=None, nested=None):
+    """Keep synthetic discussion paths off the host filesystem."""
+    mocker.patch.object(config_utils, "discussion_path_is_missing", side_effect=lambda path: path != nested)
+    mocker.patch("os.path.isdir", side_effect=lambda path: path == folder)
+    mocker.patch("os.path.isfile", side_effect=lambda path: path == flat)
 
 
 @pytest.fixture
@@ -231,7 +236,7 @@ class TestConfigUtils:
         mocker.patch('Middleware.utilities.config_utils.get_config_value',
                      return_value=mock_user_config['discussionDirectory'])
         mock_makedirs = mocker.patch('os.makedirs')
-        mocker.patch('os.path.exists', return_value=False)
+        _mock_discussion_storage(mocker)
         mocker.patch('os.path.join', side_effect=os.path.join)
 
         path = config_utils.get_discussion_file_path('discussion123', 'memories')
@@ -253,7 +258,7 @@ class TestConfigUtils:
 
         nested = os.path.join('/mock/discussions', 'disc1', 'memories.json')
         legacy = os.path.join('/mock/discussions', 'disc1_memories.json')
-        mocker.patch('os.path.exists', side_effect=lambda p: p == legacy)
+        _mock_discussion_storage(mocker, flat=legacy)
 
         path = config_utils.get_discussion_file_path('disc1', 'memories')
 
@@ -270,7 +275,7 @@ class TestConfigUtils:
         mocker.patch('os.path.join', side_effect=os.path.join)
 
         nested = os.path.join('/mock/discussions', 'disc1', 'memories.json')
-        mocker.patch('os.path.exists', return_value=True)
+        _mock_discussion_storage(mocker, nested=nested, flat=os.path.join('/mock/discussions', 'disc1_memories.json'))
 
         path = config_utils.get_discussion_file_path('disc1', 'memories')
 
@@ -286,7 +291,7 @@ class TestConfigUtils:
         mocker.patch('Middleware.utilities.config_utils.get_project_root_directory_path',
                      return_value='/project')
         mock_makedirs = mocker.patch('os.makedirs')
-        mocker.patch('os.path.exists', return_value=False)
+        _mock_discussion_storage(mocker)
         mocker.patch('os.path.join', side_effect=os.path.join)
 
         path = config_utils.get_discussion_file_path('disc1', 'memories')
@@ -307,7 +312,7 @@ class TestConfigUtils:
         mocker.patch('Middleware.utilities.config_utils.get_project_root_directory_path',
                      return_value='/project')
         mock_makedirs = mocker.patch('os.makedirs')
-        mocker.patch('os.path.exists', return_value=False)
+        _mock_discussion_storage(mocker)
         mocker.patch('os.path.join', side_effect=os.path.join)
 
         path = config_utils.get_discussion_file_path('disc1', 'chat_summary')
@@ -318,25 +323,16 @@ class TestConfigUtils:
         assert path == expected
         mock_makedirs.assert_called_once_with(expected_dir, exist_ok=True)
 
-    def test_get_discussion_file_path_falls_back_when_directory_cannot_be_created(self, mocker):
-        """
-        Tests that an uncreatable discussionDirectory falls back to the legacy
-        location under Public/DiscussionIds as a last resort.
-        """
-        mocker.patch('Middleware.utilities.config_utils.get_config_value', return_value='D:\\Temp')
-        mocker.patch('Middleware.utilities.config_utils.get_project_root_directory_path',
-                     return_value='/project')
-        mock_makedirs = mocker.patch('os.makedirs', side_effect=[OSError("bad path"), None])
-        mocker.patch('os.path.exists', return_value=False)
-        mocker.patch('os.path.join', side_effect=os.path.join)
-
-        path = config_utils.get_discussion_file_path('disc1', 'memories')
-
-        legacy_base_dir = os.path.join('/project', 'Public', 'DiscussionIds')
-        expected_dir = os.path.join(legacy_base_dir, 'disc1')
-        expected = os.path.join(expected_dir, 'memories.json')
-        assert path == expected
-        assert mock_makedirs.call_count == 2
+    def test_unavailable_discussion_root_does_not_redirect_new_files(self, mocker):
+        """An unavailable destination must not move new data to another folder."""
+        mocker.patch.object(config_utils, "_resolve_discussions_root", return_value="selected")
+        mocker.patch.object(config_utils, "_legacy_discussions_root", return_value="legacy")
+        create = mocker.patch("os.makedirs", side_effect=[OSError("unavailable"), None])
+        _mock_discussion_storage(mocker)
+        folder = os.path.join("selected", "disc1")
+        for _ in range(2):
+            assert config_utils.get_discussion_file_path("disc1", "memories") == os.path.join(folder, "memories.json")
+        assert create.call_args_list == [mocker.call(folder, exist_ok=True)] * 2
 
     def test_get_discussion_file_path_sticks_to_legacy_folder_when_present(self, mocker):
         """
@@ -355,7 +351,7 @@ class TestConfigUtils:
 
         target_folder = os.path.join('/shared/alice/Public', 'DiscussionIds', 'disc1')
         legacy_folder = os.path.join('/project', 'Public', 'DiscussionIds', 'disc1')
-        mocker.patch('os.path.exists', side_effect=lambda p: p == legacy_folder)
+        _mock_discussion_storage(mocker, folder=legacy_folder)
 
         path = config_utils.get_discussion_file_path('disc1', 'memories')
 
@@ -375,7 +371,7 @@ class TestConfigUtils:
         mocker.patch('Middleware.utilities.config_utils.get_project_root_directory_path',
                      return_value='/project')
         mocker.patch('os.makedirs')
-        mocker.patch('os.path.exists', return_value=False)
+        _mock_discussion_storage(mocker)
         mocker.patch('os.path.join', side_effect=os.path.join)
 
         path = config_utils.get_discussion_file_path('disc1', 'memories')
@@ -393,7 +389,7 @@ class TestConfigUtils:
         mocker.patch('Middleware.utilities.config_utils.get_project_root_directory_path',
                      return_value='/project')
         mocker.patch('os.makedirs')
-        mocker.patch('os.path.exists', return_value=False)
+        _mock_discussion_storage(mocker)
         mocker.patch('os.path.join', side_effect=os.path.join)
 
         path = config_utils.get_discussion_file_path('disc1', 'memories')
@@ -415,7 +411,7 @@ class TestConfigUtils:
 
         nested = os.path.join('/mock/discussions', 'userhash', 'disc1', 'memories.json')
         legacy = os.path.join('/mock/discussions', 'disc1_memories.json')
-        mocker.patch('os.path.exists', side_effect=lambda p: p == legacy)
+        _mock_discussion_storage(mocker, flat=legacy)
 
         path = config_utils.get_discussion_file_path('disc1', 'memories', api_key_hash='userhash')
 
@@ -877,7 +873,7 @@ class TestGetDiscussionCondensationTrackerFilePath:
         mocker.patch('Middleware.utilities.config_utils.get_config_value',
                      return_value='/mock/discussions')
         mocker.patch('os.makedirs')
-        mocker.patch('os.path.exists', return_value=False)
+        _mock_discussion_storage(mocker)
         mocker.patch('os.path.join', side_effect=os.path.join)
 
         result = config_utils.get_discussion_condensation_tracker_file_path('disc123')
@@ -933,14 +929,15 @@ class TestGetDiscussionVisionResponsesFilePath:
         """Tests that the vision responses file path is correctly constructed."""
         mocker.patch('Middleware.utilities.config_utils.get_config_value',
                      return_value='/mock/discussions')
-        mocker.patch('os.makedirs')
-        mocker.patch('os.path.exists', return_value=False)
+        create_folder = mocker.patch('os.makedirs')
+        _mock_discussion_storage(mocker)
         mocker.patch('os.path.join', side_effect=os.path.join)
 
         result = config_utils.get_discussion_vision_responses_file_path('disc456')
 
         expected = os.path.join('/mock/discussions', 'disc456', 'vision_responses.json')
         assert result == expected
+        create_folder.assert_not_called()
 
     def test_delegates_to_get_discussion_file_path(self, mocker):
         """Tests that it delegates to get_discussion_file_path with the correct file_name."""
@@ -951,7 +948,7 @@ class TestGetDiscussionVisionResponsesFilePath:
 
         result = config_utils.get_discussion_vision_responses_file_path('disc456')
 
-        mock_get_path.assert_called_once_with('disc456', 'vision_responses', api_key_hash=None)
+        mock_get_path.assert_called_once_with('disc456', 'vision_responses', api_key_hash=None, create=False)
         assert result == '/mock/discussions/disc456_vision_responses.json'
 
 
@@ -1359,7 +1356,7 @@ class TestIsContextClampEnabled:
 
 
 class TestGetLivenessToolCall:
-    """Tests for get_liveness_tool_call, the user-level liveness guard config."""
+    """Validate the optional tool signature for legacy history filtering."""
 
     def test_returns_valid_config(self, mocker):
         config = {"toolName": "bash", "arguments": {"command": "echo continuing"}}
@@ -1681,16 +1678,6 @@ class TestConfigPathBuilders:
         mock_wf.assert_called_once_with('CompactorSettings')
         assert result == '/cfg/Workflows/user/CompactorSettings.json'
 
-
-# ###############################################################
-# Merged in from the former test_config_utils_hardening.py
-# (2026-07-18). These were split out only while this file was
-# under active modification; that settling point has arrived, so
-# they now live here. Verbatim move; no assertions changed.
-# Security/contract tests for path-traversal rejection
-# (_is_safe_flat_config_name, load_mcp_server_config,
-# try_get_endpoint_config) and leading-~ expansion (_expand_user_path).
-# ###############################################################
 
 class TestIsSafeFlatConfigName:
     """Direct tests for the _is_safe_flat_config_name traversal gate."""

@@ -1,61 +1,79 @@
+# Middleware/workflows/tools/slow_but_quality_rag_tool.py
+"""Generate and retrieve file and vector memories for configured workflows."""
+
 import json
 import logging
+import math
 import os
 import re
 import threading
 from copy import deepcopy
 from dataclasses import replace as dc_replace
 from typing import List, Dict, Any, Optional
+from weakref import WeakValueDictionary
 
+from Middleware.exceptions.early_termination_exception import EarlyTerminationException
+from Middleware.models.generated_text import CappedText, has_complete_text
 from Middleware.services.embedding_service import EmbeddingService
 from Middleware.services.llm_service import LlmHandlerService
 from Middleware.services.memory_service import MemoryService
 from Middleware.utilities import vector_db_utils, vector_math_utils
-from Middleware.utilities.config_utils import get_discussion_memory_file_path, get_endpoint_config, load_config, \
+from Middleware.utilities.config_utils import get_current_username, get_discussion_memory_file_path, get_endpoint_config, load_config, \
     get_discussion_id_workflow_path, get_discussion_condensation_tracker_file_path, get_estimation_level_multiplier, \
     get_discussion_state_document_file_path
 from Middleware.utilities.file_utils import read_chunks_with_hashes, \
     update_chunks_with_hashes, read_condensation_tracker, write_condensation_tracker, \
     read_plain_text_file, write_plain_text_file
 from Middleware.utilities.hashing_utils import extract_text_blocks_from_hashed_chunks, find_last_matching_hash_message, \
-    chunk_messages_with_hashes, hash_single_message
+    chunk_messages_with_hashes, hash_content, hash_single_message, message_bookmarks
+from Middleware.utilities.memory_lock_utils import get_memory_lock
+from Middleware.utilities.memory_source_utils import has_usable_memory, retains_memory_source
 from Middleware.utilities.prompt_extraction_utils import extract_last_n_turns
+from Middleware.utilities.recovery_utils import report_degradation
 from Middleware.utilities.search_utils import filter_keywords_by_speakers, advanced_search_in_chunks, search_in_chunks
 from Middleware.utilities.text_utils import get_message_chunks, clear_out_user_assistant_from_chunks, \
-    rough_estimate_token_length
-from Middleware.workflows.models.execution_context import ExecutionContext
+    rough_estimate_token_length, escape_brackets_in_string
+from Middleware.workflows.models.execution_context import ExecutionContext, active_chunk, defer_chunk_memory
 
 from Middleware.utilities.sensitive_logging_utils import get_sensitive_logger
 
 logger = get_sensitive_logger(__name__)
 
-# Per-discussion locks to prevent concurrent condensation of the same memory file.
-# Capped at _MAX_CONDENSATION_LOCKS to prevent unbounded growth on long-running servers.
-_condensation_locks: Dict[str, threading.Lock] = {}
+_live_condensation_locks = WeakValueDictionary()
+_condensation_locks = {}
 _condensation_locks_guard = threading.Lock()
 _MAX_CONDENSATION_LOCKS = 500
-# Bounded wait (seconds) for the per-discussion condensation lock. Generous on purpose:
-# a concurrent request condensing a large memory file can legitimately hold the lock for
-# minutes, and the bound only exists to stop a permanently-stuck holder from hanging the
-# (often post-returnToUser) memory node, and its reader greenlet, for the life of the
-# process. Override per workflow with 'condensationLockTimeoutSeconds'; set it to 0 (or
-# negative) to wait indefinitely (the original, unbounded behavior).
+# A concurrent request may spend several minutes condensing a large memory file.
 _DEFAULT_CONDENSATION_LOCK_TIMEOUT_SECONDS = 600
 
 
-def _get_condensation_lock(discussion_id: str) -> threading.Lock:
-    """Returns a per-discussion lock, creating one if it doesn't exist yet."""
+def fill_memory_prompt(template: str, values: Dict[str, str]) -> str:
+    """Insert literal memory data once, protecting braces during workflow formatting.
+
+    Args:
+        template (str): Authored prompt before workflow variable expansion.
+        values (Dict[str, str]): Bracketed placeholders and their literal values.
+
+    Returns:
+        str: Prompt ready for the workflow variable manager.
+    """
+    pattern = "|".join(re.escape(key) for key in values)
+    return re.sub(pattern, lambda match: escape_brackets_in_string(values[match[0]]), template)
+
+
+def _get_condensation_lock(discussion_id: str, api_key_hash: Optional[str] = None) -> threading.Lock:
+    """Look up the lock for automatic file generation and condensation.
+
+    Args:
+        discussion_id (str): Discussion owning the memory file.
+        api_key_hash (str | None): Optional per-user storage namespace.
+
+    Returns:
+        threading.Lock: Shared file lock for the caller to acquire.
+    """
     with _condensation_locks_guard:
-        if discussion_id not in _condensation_locks:
-            if len(_condensation_locks) >= _MAX_CONDENSATION_LOCKS:
-                # Evict the oldest entry (first key in insertion order),
-                # but only if it is not currently held by another thread.
-                oldest_key = next(iter(_condensation_locks))
-                oldest_lock = _condensation_locks[oldest_key]
-                if not oldest_lock.locked():
-                    del _condensation_locks[oldest_key]
-            _condensation_locks[discussion_id] = threading.Lock()
-        return _condensation_locks[discussion_id]
+        return get_memory_lock(discussion_id, api_key_hash, _live_condensation_locks,
+                               _condensation_locks, _MAX_CONDENSATION_LOCKS)
 
 
 class SlowButQualityRAGTool:
@@ -69,6 +87,7 @@ class SlowButQualityRAGTool:
     """
 
     def __init__(self):
+        """Use the memory service for saved summaries and retrieval."""
         self.memory_service = MemoryService()
 
     @staticmethod
@@ -82,22 +101,51 @@ class SlowButQualityRAGTool:
         Returns:
             Any: The parsed Python dictionary or list, or None if parsing fails.
         """
-        if not llm_output:
-            logger.warning("Received empty or None output to parse for JSON.")
+        if not has_complete_text(llm_output):
+            logger.warning("No complete text response to parse for vector memory.")
             return None
-        # Regex to find JSON in a markdown block or a raw object/array
-        match = re.search(r'```json\s*([\s\S]*?)\s*```|(\{[\s\S]*\}|\[[\s\S]*\])', llm_output)
+        # Keep mismatched outer delimiters so an unfinished array cannot pass as its first object.
+        match = re.search(r'```json\s*([\s\S]*?)\s*```|([\[{][\s\S]*[\]}])', llm_output)
         if match:
             # Prioritize the content of the markdown block if present
-            json_str = match.group(1) if match.group(1) else match.group(2)
+            json_str = match.group(1) if match.group(1) is not None else match.group(2)
             try:
                 return json.loads(json_str)
             except json.JSONDecodeError as e:
-                logger.error(f"Failed to decode extracted JSON string: {json_str}. Error: {e}")
+                logger.warning("Failed to decode extracted JSON at line %d, column %d.", e.lineno, e.colno)
+                return None
+            except (ValueError, RecursionError):
+                logger.warning("Vector memory exceeded the JSON parser limits.")
                 return None
         else:
             logger.warning("Could not find a JSON block or object in the LLM output.")
             return None
+
+    @staticmethod
+    def _vector_search_fields(record: object, index_topics: bool) -> dict | None:
+        """Select text used for automatic vector memory storage and retrieval.
+
+        Args:
+            record (object): One decoded extraction result.
+            index_topics (bool): Whether topics contribute to keyword search.
+
+        Returns:
+            dict | None: Search fields without nested data, or None for an unusable fact.
+        """
+        if not isinstance(record, dict) or not {'title', 'summary', 'entities', 'key_phrases'} <= record.keys():
+            return None
+        if not isinstance(record['title'], str) or not has_complete_text(record['summary']):
+            return None
+        fields = {'title': record['title'], 'summary': record['summary']}
+        for key in ('entities', 'key_phrases', 'topics'):
+            if key == 'topics' and (not index_topics or key not in record):
+                continue
+            value = record[key]
+            if isinstance(value, list):
+                fields[key] = [item for item in value if isinstance(item, str)]
+            else:
+                fields[key] = value if isinstance(value, str) else []
+        return fields
 
     def generate_and_store_vector_memories(self, hashed_chunks: List[tuple], config: Dict,
                                             context: ExecutionContext) -> int:
@@ -106,9 +154,9 @@ class SlowButQualityRAGTool:
 
         This method processes text chunks, generates structured JSON metadata using
         an LLM or a sub-workflow, and stores the resulting memory and metadata
-        in the discussion-specific vector database. After each chunk is successfully
-        processed, the corresponding hash is written to the hash log, making the
-        process resumable if interrupted.
+        in the discussion-specific vector database. An explicit empty array
+        allows the next chunk to run without recording a bookmark of its own.
+        Stop at an incomplete review so later bookmarks cannot skip it.
 
         Args:
             hashed_chunks (List[tuple]): A list of tuples, each containing (text_chunk, hash).
@@ -117,12 +165,16 @@ class SlowButQualityRAGTool:
 
         Returns:
             int: The total number of memories successfully stored in the vector database.
+
+        Raises:
+            EarlyTerminationException: Extraction, embedding or state merging was cancelled.
         """
-        rag_system_prompt = "You are an expert AI assistant that analyzes text and outputs a structured JSON object..."
-        rag_prompt = """Analyze the following memory text and generate a JSON object...
-Memory Text:
-[TextChunk]
-JSON Output:"""
+        rag_system_prompt = (
+            "Extract durable facts from the provided text. Return only a JSON array of objects "
+            "with title and summary as strings and entities and key_phrases as arrays of strings. "
+            "Use a concise factual summary for each record. If there are no facts, return []."
+        )
+        rag_prompt = "Memory text:\n[TextChunk]"
 
         vector_workflow_name = config.get('vectorMemoryWorkflowName')
         llm_handler = None
@@ -163,56 +215,48 @@ JSON Output:"""
                     chunk, rag_prompt, rag_system_prompt, temp_llm_context
                 )
 
-            if json_string_output:
-                parsed_json = self._parse_llm_json_output(json_string_output)
+            parsed = self._parse_llm_json_output(json_string_output)
+            if not isinstance(parsed, (dict, list)):
+                report_degradation("Vector memory",
+                                   "Incomplete extraction. Keeping prior progress. Check the memory endpoint.")
+                defer_chunk_memory()
+                break
+            memories = [parsed] if isinstance(parsed, dict) else parsed
+            if not memories:
+                if re.fullmatch(r'\s*(?:\[\s*\]|```json\s*\[\s*\]\s*```)\s*', json_string_output):
+                    continue
+                # A fragment embedded in an incomplete reply is not a no-change decision.
+                report_degradation("Vector memory", "Review deferred. Return an explicit empty array for no new facts.")
+                defer_chunk_memory()
+                break
 
-                memories_to_process = []
-                if isinstance(parsed_json, dict):
-                    memories_to_process.append(parsed_json)
-                elif isinstance(parsed_json, list):
-                    memories_to_process = parsed_json
+            index_topics = bool(config.get('vectorMemoryIndexTopics', False))
+            accepted = [fields for record in memories if (fields := self._vector_search_fields(record, index_topics))]
+            columns = {}
+            search_text = []
+            for fields in accepted:
+                for name, value in fields.items():
+                    items = value if isinstance(value, list) else [value]
+                    columns.setdefault(name, []).extend(items)
+                    search_text.extend(items)
+            # A generated summary between verbatim titles can hide a complete transcript.
+            if any(retains_memory_source(values, context.messages, chunk)
+                   for values in (search_text, *columns.values())):
+                report_degradation("Vector memory", "Extraction repeated the source. Check the extraction prompt.")
+                defer_chunk_memory()
+                break
 
-                successful_adds = 0
-                stored_summaries = []
-                stored_id_text_pairs = []
-                for memory_metadata in memories_to_process:
-                    if isinstance(memory_metadata, dict):
-                        required_keys = ['title', 'summary', 'entities', 'key_phrases']
-                        if all(k in memory_metadata for k in required_keys):
-                            memory_summary = memory_metadata['summary']
-                            memory_id = vector_db_utils.add_memory_to_vector_db(
-                                context.discussion_id,
-                                memory_summary,
-                                json.dumps(memory_metadata),
-                                api_key_hash=context.api_key_hash,
-                                index_topics=bool(config.get('vectorMemoryIndexTopics', False)),
-                            )
-                            if memory_id is not None:
-                                successful_adds += 1
-                                stored_summaries.append(memory_summary)
-                                stored_id_text_pairs.append((memory_id, memory_summary))
-
-                if successful_adds > 0:
-                    # Write the hash immediately after successfully storing memories for this chunk
-                    # This makes the process resumable: if interrupted, we can pick up from the last hash
-                    vector_db_utils.add_vector_check_hash(
-                        context.discussion_id, chunk_hash, api_key_hash=context.api_key_hash
-                    )
-                    logger.info(
-                        f"Successfully generated and stored {successful_adds} vector memory/memories for discussion {context.discussion_id}. Hash logged for resumability.")
-                    total_memories_stored += successful_adds
-                    # Both run after the hash log on purpose: a failure in either must
-                    # not cause this chunk's facts to be re-extracted (and duplicated in
-                    # the vector DB) on the next pass. The facts stay searchable either way.
-                    self._store_embeddings_for_new_memories(config, context, stored_id_text_pairs)
-                    self._update_state_document(config, context, stored_summaries)
-                elif memories_to_process:
-                    logger.error(
-                        "Vector DB rejected all %d parsed memory/memories for this chunk; "
-                        "hash not logged, chunk will be retried on the next pass.",
-                        len(memories_to_process))
-                else:
-                    logger.error("Received empty response from LLM/workflow for vector memory generation.")
+            stored = vector_db_utils.store_vector_chunk(
+                context.discussion_id, accepted, chunk_hash, api_key_hash=context.api_key_hash,
+                index_topics=index_topics,
+            ) if accepted else []
+            if not stored:
+                report_degradation("Vector memory", "No facts saved. Check the extraction format and database access.")
+                defer_chunk_memory()
+                break
+            total_memories_stored += len(stored)
+            # Optional updates must not prevent recording completed extraction.
+            self._merge_stored_facts(config, context, stored, chunk)
 
         return total_memories_stored
 
@@ -227,16 +271,16 @@ JSON Output:"""
         embedding for the endpoint's model are embedded in the same call, so a
         pre-embedding database heals gradually with no bulk migration.
 
-        Best-effort by design: any failure is logged and swallowed. Memories
-        without embeddings remain fully searchable via BM25, and hybrid search
-        degrades gracefully, so a down embeddings endpoint costs nothing but
-        semantic coverage.
+        Embedding failures leave the stored summaries available for keyword search.
 
         Args:
             config (Dict): The discussion ID workflow settings dictionary.
             context (ExecutionContext): The current workflow execution context.
             id_text_pairs (List[tuple]): (memory_id, memory_text) pairs for the
                 memories just stored in this chunk.
+
+        Raises:
+            EarlyTerminationException: The embedding request was cancelled.
         """
         endpoint_name = config.get('embeddingEndpointName')
         if not endpoint_name:
@@ -267,8 +311,7 @@ JSON Output:"""
             vectors = service.get_embeddings([text for _, text in pairs],
                                              request_id=context.request_id)
             if not vectors:
-                logger.error("Embeddings endpoint '%s' returned no vectors; skipping embedding storage.",
-                             endpoint_name)
+                report_degradation("Memory embeddings", "No vectors returned. Keyword search remains available.")
                 return
 
             blobs = [(memory_id, vector_math_utils.vector_to_blob(vector))
@@ -278,9 +321,11 @@ JSON Output:"""
                 api_key_hash=context.api_key_hash)
             logger.info("Stored %d embedding(s) for discussion %s (model '%s').",
                         stored, context.discussion_id, service.model_name)
-        except Exception as e:
-            logger.error("Failed to store embeddings for discussion '%s': %s",
-                         context.discussion_id, e, exc_info=True)
+        except EarlyTerminationException:
+            raise
+        except Exception:
+            report_degradation("Memory embeddings",
+                               "Cannot store embeddings. Check the endpoint and database. Keyword search remains available.")
         finally:
             if service:
                 service.close()
@@ -289,39 +334,87 @@ JSON Output:"""
     # small documents legitimately fluctuate while the early conversation settles.
     STATE_DOCUMENT_SHRINK_GUARD_FLOOR_CHARS = 500
 
-    def _update_state_document(self, config: Dict, context: ExecutionContext,
-                               new_memory_texts: List[str]) -> None:
+    @staticmethod
+    def _state_document_workflow(config: Dict) -> Optional[str]:
+        """Report an enabled state update with no configured merge workflow.
+
+        Args:
+            config (Dict): Discussion memory settings.
+
+        Returns:
+            str | None: Workflow name, or None for disabled or incomplete settings.
         """
-        Merges newly created vector memories into the discussion's state document.
+        if not config.get('useStateDocument'):
+            return None
+        name = config.get('stateDocumentWorkflowName')
+        if not name:
+            logger.error("useStateDocument is true but no stateDocumentWorkflowName is configured. "
+                         "Skipping state document update.")
+            return None
+        return name
 
-        Runs the sub-workflow named by 'stateDocumentWorkflowName' with two scoped
-        inputs: the new memory texts (agent1Input) and the current state document
-        (agent2Input). The workflow's final output replaces the document on disk.
-        The update is best-effort: any failure is logged and swallowed so that
-        vector memory storage, which has already succeeded and been hash-logged,
-        is never affected.
+    def _merge_stored_facts(self, config, context, stored, chunk):
+        """Embed committed facts and carry missed state updates into the next authored merge.
 
-        Safety guards protect the existing document from a misbehaving LLM:
-        an empty output is rejected; an output that shrinks the document below
-        'stateDocumentMinRetentionRatio' (default 0.5) of its previous size is
-        rejected; and the previous version is copied to 'state_document.md.bak'
-        before every overwrite.
+        Args:
+            config (Dict): Discussion memory settings.
+            context (ExecutionContext): Current workflow execution context.
+            stored (List[tuple[int, str]]): Committed memory ID and summary pairs, oldest first.
+            chunk (str): Original input for the source comparison.
+
+        Raises:
+            EarlyTerminationException: Embedding or merging was cancelled.
+        """
+        scope = None
+        saved = False
+        pending = []
+        try:
+            workflow_name = self._state_document_workflow(config)
+            if workflow_name:
+                scope = hash_content(json.dumps([context.discussion_id, get_current_username(), workflow_name]))
+            self._store_embeddings_for_new_memories(config, context, stored)
+            if scope:
+                pending = vector_db_utils.pending_state_facts(
+                    context.discussion_id, scope, stored[0][0], api_key_hash=context.api_key_hash)
+                facts = [text for _, text in pending + stored]
+                saved = self._update_state_document(config, context, facts, source_chunk=chunk)
+        except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+            report_degradation("State document", "Cannot prepare an update. Check the profile and vector database.")
+        finally:
+            # Cancellation must propagate even if tracking these committed IDs fails.
+            if scope and (pending or not saved):
+                ids = [memory_id for memory_id, _ in (pending if saved else stored)]
+                try:
+                    vector_db_utils.record_state_result(
+                        context.discussion_id, scope, ids, saved, api_key_hash=context.api_key_hash)
+                except (OSError, RuntimeError, ValueError, TypeError, KeyError):
+                    report_degradation("State document", "Cannot track missed facts. Check the vector database.")
+
+    def _update_state_document(self, config: Dict, context: ExecutionContext,
+                               new_memory_texts: List[str], *, source_chunk: str = '') -> bool:
+        """
+        Merge pending and newly committed summaries into the discussion's state document.
+
+        The configured workflow receives the summaries in agent1Input and the current
+        document in agent2Input. Blank or capped output, recognized source copies and
+        excessive shrinkage leave the prior document in place. Replacement uses one
+        backup and runs separately from the committed vector transaction.
 
         Args:
             config (Dict): The discussion ID workflow settings dictionary.
             context (ExecutionContext): The current workflow execution context.
-            new_memory_texts (List[str]): The memory summaries just stored for one chunk.
+            new_memory_texts (List[str]): Earlier missed summaries followed by the new facts.
+            source_chunk (str): Optional current chunk for the echo comparison. Defaults to empty.
+
+        Returns:
+            bool: True after saving, False for skipped, rejected or failed updates.
+
+        Raises:
+            EarlyTerminationException: The merge workflow was cancelled.
         """
-        if not config.get('useStateDocument', False):
-            return
-        workflow_name = config.get('stateDocumentWorkflowName')
-        if not workflow_name:
-            logger.error(
-                "useStateDocument is true but no stateDocumentWorkflowName is configured; "
-                "skipping state document update.")
-            return
-        if not new_memory_texts:
-            return
+        workflow_name = self._state_document_workflow(config)
+        if not workflow_name or not new_memory_texts:
+            return False
 
         try:
             filepath = get_discussion_state_document_file_path(
@@ -341,33 +434,32 @@ JSON Output:"""
                 api_key=context.api_key
             )
 
-            if not updated_document or not str(updated_document).strip():
-                logger.error(
-                    "State document workflow '%s' returned empty output; keeping existing document.",
-                    workflow_name)
-                return
+            if not has_usable_memory(updated_document, context.messages, source_chunk):
+                report_degradation("State document",
+                                   "No usable update. Keeping existing document. Check the merge workflow.")
+                return False
 
-            updated_document = str(updated_document).strip()
+            updated_document = updated_document.strip()
 
             retention_ratio = config.get('stateDocumentMinRetentionRatio', 0.5)
             if (retention_ratio and len(current_document) > self.STATE_DOCUMENT_SHRINK_GUARD_FLOOR_CHARS
                     and len(updated_document) < retention_ratio * len(current_document)):
-                logger.error(
-                    "State document workflow '%s' shrank the document from %d to %d characters, below "
-                    "the minimum retention ratio of %s; keeping existing document. If this shrink was "
-                    "intended, lower 'stateDocumentMinRetentionRatio' in the discussion ID workflow "
-                    "settings.",
-                    workflow_name, len(current_document), len(updated_document), retention_ratio)
-                return
+                report_degradation("State document",
+                                   "Update too short. Keeping existing document. Check the merge workflow "
+                                   "and stateDocumentMinRetentionRatio.")
+                return False
 
             write_plain_text_file(filepath, updated_document,
                                   encryption_key=context.encryption_key,
                                   backup_suffix='.bak')
             logger.info("State document updated for discussion %s (%d -> %d characters).",
                         context.discussion_id, len(current_document), len(updated_document))
-        except Exception as e:
-            logger.error("Failed to update state document for discussion '%s': %s",
-                         context.discussion_id, e, exc_info=True)
+            return True
+        except EarlyTerminationException:
+            raise
+        except Exception:
+            report_degradation("State document", "Cannot update the document. Check the merge workflow and storage.")
+            return False
 
     def perform_keyword_search(self, keywords: str, target: str, context: ExecutionContext):
         """
@@ -445,24 +537,22 @@ JSON Output:"""
 
     @staticmethod
     def _resolve_condensation_lock_timeout(workflow_config: Dict) -> float:
-        """Returns the bounded wait (seconds) for the per-discussion condensation lock.
-
-        Reads 'condensationLockTimeoutSeconds' from the memory workflow config, defaulting
-        to a generous bound. A value of 0 or negative means wait indefinitely (restoring
-        the original unbounded behavior). A non-numeric value falls back to the default.
+        """Resolve the file memory lock wait, defaulting invalid or unsupported timeouts.
 
         Args:
-            workflow_config (Dict): The memory workflow config; may carry
-                'condensationLockTimeoutSeconds'.
+            workflow_config (Dict): Memory settings with optional 'condensationLockTimeoutSeconds'.
 
         Returns:
             float: The lock wait in seconds (0 or negative means wait indefinitely).
         """
         raw = workflow_config.get('condensationLockTimeoutSeconds', _DEFAULT_CONDENSATION_LOCK_TIMEOUT_SECONDS)
         try:
-            return float(raw)
-        except (TypeError, ValueError):
+            timeout = float(raw)
+        except (TypeError, ValueError, OverflowError):
             return float(_DEFAULT_CONDENSATION_LOCK_TIMEOUT_SECONDS)
+        if not math.isfinite(timeout) or timeout > threading.TIMEOUT_MAX:
+            return float(_DEFAULT_CONDENSATION_LOCK_TIMEOUT_SECONDS)
+        return timeout
 
     def handle_discussion_id_flow(self, context: ExecutionContext, force_file_memory: bool = False) -> None:
         """
@@ -474,7 +564,11 @@ JSON Output:"""
 
         Args:
             context (ExecutionContext): The current workflow execution context.
-            force_file_memory (bool): If True, forces the file-based memory path, ignoring the config.
+            force_file_memory (bool): Use file storage even for a vector discussion. Defaults to False.
+
+        Raises:
+            OSError: Required vector progress or other storage could not be accessed.
+            EarlyTerminationException: The request was cancelled.
         """
         if not context.discussion_id:
             logger.debug("No discussion_id, skipping memory generation.")
@@ -484,10 +578,19 @@ JSON Output:"""
             logger.debug("Less than 3 messages, no memory will be generated.")
             return
 
-        messages_copy = [m for m in deepcopy(context.messages) if m.get('role') != 'system']
+        # Empty anonymous tool results belong in the prompt but all share the same memory hash.
+        messages_copy = [
+            m for m in deepcopy(context.messages)
+            if m.get('role') != 'system' and not (
+                m.get('role') == 'tool' and not m.get('tool_call_id') and not m.get('images')
+                and not (m.get('content') or '').strip()
+            )
+        ]
         # This method uses a specific, separate config file to govern its behavior.
         discussion_id_workflow_config = load_config(get_discussion_id_workflow_path())
         use_vector_memory_from_config = discussion_id_workflow_config.get('useVectorForQualityMemory', False)
+        progress = active_chunk.get()
+        earlier_hashes = progress.earlier_hashes if progress else None
 
         if use_vector_memory_from_config and not force_file_memory:
             vector_db_utils.initialize_vector_db(context.discussion_id, api_key_hash=context.api_key_hash)
@@ -502,34 +605,20 @@ JSON Output:"""
 
             # 1. Get the history of the last N hashes, not just one.
             hash_history = vector_db_utils.get_vector_check_hash_history(
-                context.discussion_id, limit=10, api_key_hash=context.api_key_hash
+                context.discussion_id, limit=10, api_key_hash=context.api_key_hash, require_read=True
             )
 
-            start_index = 0  # Default to the beginning if no hash is found
-            if hash_history:
-                # Build a hash-to-index lookup for eligible messages (O(n) instead of O(n*m))
-                msg_hash_to_index = {}
-                for i in range(end_index):
-                    msg_hash = hash_single_message(messages_copy[i])
-                    msg_hash_to_index[msg_hash] = i  # Last occurrence wins
-
-                found_match = False
-                for historical_hash in hash_history:
-                    matched_idx = msg_hash_to_index.get(historical_hash)
-                    if matched_idx is not None:
-                        start_index = matched_idx + 1
-                        found_match = True
-                        logger.info(
-                            f"Found matching historical hash at message index {matched_idx}. Starting memory generation from there.")
-                        break
-
-                if not found_match:
-                    logger.warning(
-                        f"Could not find any of the last {len(hash_history)} historical hashes for {context.discussion_id}. Reprocessing all eligible messages.")
-
-            new_message_content_to_process = []
-            if start_index < end_index:
-                new_message_content_to_process = messages_copy[start_index:end_index]
+            eligible_messages = messages_copy[:end_index]
+            max_messages = discussion_id_workflow_config.get('vectorMemoryMaxMessagesBetweenChunks', 5)
+            bookmarks = message_bookmarks(
+                eligible_messages, [hash_single_message(m) for m in eligible_messages], hash_history,
+                group_size=max_messages, group_number=progress.group_number if progress else None,
+                earlier_hashes=earlier_hashes)
+            num_new = find_last_matching_hash_message(
+                eligible_messages, [("", h) for h in reversed(hash_history)],
+                turns_to_skip_looking_back=0, bookmarks=bookmarks, earlier_hashes=earlier_hashes)
+            start_index = end_index - num_new
+            new_message_content_to_process = eligible_messages[start_index:]
 
             if new_message_content_to_process:
                 chunk_size = discussion_id_workflow_config.get('vectorMemoryChunkEstimatedTokenSize', 1000)
@@ -541,19 +630,21 @@ JSON Output:"""
                 # unchanged). Memory bypasses dispatch, so this is NOT gated on the clamp;
                 # the level value in this config is the opt-in.
                 chunk_size = int(chunk_size * get_estimation_level_multiplier(discussion_id_workflow_config))
-                max_messages = discussion_id_workflow_config.get('vectorMemoryMaxMessagesBetweenChunks', 5)
 
+                # A child receives a fixed group. Its unfinished suffix cannot grow on the next turn.
+                eligible = (messages_copy[:end_index] if start_index and progress is not None
+                            else new_message_content_to_process)
                 token_count = rough_estimate_token_length(
-                    '\n'.join(m['content'] for m in new_message_content_to_process if 'content' in m)
+                    '\n'.join(m['content'] for m in eligible if 'content' in m)
                 )
 
                 logger.info(
-                    f"Vector memory trigger check: {len(new_message_content_to_process)} new messages, "
+                    f"Vector memory trigger check: {len(eligible)} eligible messages, "
                     f"~{token_count} estimated tokens. "
                     f"Thresholds: {max_messages} messages / {chunk_size} tokens.")
 
                 trigger_by_tokens = token_count >= chunk_size
-                trigger_by_messages = len(new_message_content_to_process) >= max_messages
+                trigger_by_messages = len(eligible) >= max_messages
 
                 if not trigger_by_tokens and not trigger_by_messages:
                     logger.info("Neither threshold met. No vector memories generated.")
@@ -566,7 +657,8 @@ JSON Output:"""
                 else:
                     logger.info("Message count threshold met. Generating vector memories.")
 
-                hashed_chunks = chunk_messages_with_hashes(new_message_content_to_process, chunk_size)
+                hashed_chunks = chunk_messages_with_hashes(
+                    new_message_content_to_process, chunk_size, bookmarks=bookmarks[start_index:end_index])
                 text_chunks = extract_text_blocks_from_hashed_chunks(hashed_chunks)
 
                 if not text_chunks:
@@ -576,36 +668,44 @@ JSON Output:"""
                     # making the process resumable if interrupted
                     memories_stored = self.generate_and_store_vector_memories(hashed_chunks, discussion_id_workflow_config, context)
                     if memories_stored > 0:
-                        logger.info(f"Completed vector memory generation. Total memories stored: {memories_stored}.")
-                    else:
-                        logger.warning("Chunking produced text but no memories were successfully stored.")
-        else:
-            # This is the file-based memory path
+                        logger.info("Stored %d vector memories.", memories_stored)
+            return
+
+        # A previous holder may have advanced the bookmark while this request waited.
+        lock = _get_condensation_lock(context.discussion_id, context.api_key_hash)
+        lock_timeout = self._resolve_condensation_lock_timeout(discussion_id_workflow_config)
+        acquired = lock.acquire() if lock_timeout <= 0 else lock.acquire(timeout=lock_timeout)
+        if not acquired:
+            defer_chunk_memory()
+            logger.warning("Condensation lock unavailable, skipping memory generation this turn.")
+            report_degradation("File memory", "Timed out waiting for the lock. Memory update deferred.")
+            return
+        try:
             logger.debug("Running file-based memory check.")
             api_key_hash = context.api_key_hash
             encryption_key = context.encryption_key
-            filepath = get_discussion_memory_file_path(context.discussion_id, api_key_hash=api_key_hash)
-            # Check file existence BEFORE read_chunks_with_hashes, which creates the file
-            # as an empty [] if it doesn't exist. We need to distinguish between:
-            # - File doesn't exist: consolidation mode (user deleted it to regenerate)
-            # - File exists (even if empty): standard mode (both thresholds active)
-            file_exists = os.path.exists(filepath)
-            discussion_chunks = read_chunks_with_hashes(filepath, encryption_key=encryption_key)
+            try:
+                filepath = get_discussion_memory_file_path(context.discussion_id, api_key_hash=api_key_hash)
+                # A missing file triggers consolidation mode. Reading can create it.
+                file_exists = os.path.exists(filepath)
+                discussion_chunks = read_chunks_with_hashes(filepath, encryption_key=encryption_key)
+            except OSError:
+                report_degradation("File memory", "Cannot read the selected memory file. Check storage access.")
+                defer_chunk_memory()
+                return
             lookback_turns = discussion_id_workflow_config.get('lookbackStartTurn', 3)
-            new_message_content_to_process = []
-            if not discussion_chunks:
-                if len(messages_copy) > lookback_turns:
-                    new_message_content_to_process = messages_copy[:-lookback_turns]
-            else:
-                num_new_messages = find_last_matching_hash_message(
-                    messages_copy,
-                    discussion_chunks,
-                    turns_to_skip_looking_back=lookback_turns
-                )
-                if num_new_messages > 0:
-                    end_index = len(messages_copy) - lookback_turns
-                    start_index = end_index - num_new_messages
-                    new_message_content_to_process = messages_copy[max(0, start_index):end_index]
+            end_index = max(0, len(messages_copy) - lookback_turns)
+            max_messages = discussion_id_workflow_config.get('maxMessagesBetweenChunks', 5)
+            bookmarks = message_bookmarks(
+                messages_copy, [hash_single_message(m) for m in messages_copy],
+                [h for _, h in discussion_chunks],
+                group_size=max_messages, group_number=progress.group_number if progress else None,
+                earlier_hashes=earlier_hashes)
+            num_new = find_last_matching_hash_message(
+                messages_copy, discussion_chunks, turns_to_skip_looking_back=lookback_turns,
+                bookmarks=bookmarks, earlier_hashes=earlier_hashes)
+            start_index = max(0, end_index - num_new)
+            new_message_content_to_process = messages_copy[start_index:end_index]
 
             if not new_message_content_to_process:
                 logger.debug("No new messages to process for memories.")
@@ -619,7 +719,6 @@ JSON Output:"""
             # holds the intended real content. Conservative (default) = 1.0 = unchanged;
             # not gated on the dispatch clamp (the level value is the opt-in).
             chunk_size = int(chunk_size * get_estimation_level_multiplier(discussion_id_workflow_config))
-            max_messages = discussion_id_workflow_config.get('maxMessagesBetweenChunks', 5)
             token_count = rough_estimate_token_length(
                 '\n'.join(m['content'] for m in new_message_content_to_process if 'content' in m)
             )
@@ -639,56 +738,37 @@ JSON Output:"""
                     logger.info("Token threshold met. Generating new memories.")
                 else:
                     logger.info("Message count threshold met. Generating new memories.")
-                hashed_chunks = chunk_messages_with_hashes(new_message_content_to_process, chunk_size)
+                hashed_chunks = chunk_messages_with_hashes(
+                    new_message_content_to_process, chunk_size, bookmarks=bookmarks[start_index:end_index])
                 text_chunks = extract_text_blocks_from_hashed_chunks(hashed_chunks)
                 if len(hashed_chunks) >= 1:
                     logger.info("Using original file-based memory creation flow.")
                     rag_system_prompt = discussion_id_workflow_config.get('systemPrompt', '')
                     rag_prompt = discussion_id_workflow_config.get('prompt', '')
-                    # Hold the per-discussion lock across both write and condensation
-                    # to prevent concurrent memory operations from overwriting each other.
-                    # Wait is bounded so a stuck holder can't hang this (often
-                    # post-returnToUser) node forever; on timeout we skip this round
-                    # rather than proceed unlocked (which would risk the very overwrite
-                    # the lock prevents). The work is self-healing: the unprocessed
-                    # messages still meet the threshold on the next qualifying turn.
-                    lock = _get_condensation_lock(context.discussion_id)
-                    lock_timeout = self._resolve_condensation_lock_timeout(discussion_id_workflow_config)
-                    acquired = lock.acquire() if lock_timeout <= 0 else lock.acquire(timeout=lock_timeout)
-                    if not acquired:
-                        logger.warning(
-                            "Could not acquire the condensation lock for discussion %s within %ss; "
-                            "skipping memory generation this round (it will retry on the next "
-                            "qualifying turn). Set 'condensationLockTimeoutSeconds' to 0 to wait "
-                            "indefinitely.",
-                            context.discussion_id, lock_timeout,
+                    if not self.process_new_memory_chunks(text_chunks, hashed_chunks, rag_system_prompt,
+                                                          rag_prompt, discussion_id_workflow_config, context):
+                        defer_chunk_memory()
+                        return
+                    # Regenerated files start condensation at the new bookmark.
+                    if not file_exists and discussion_id_workflow_config.get('condenseMemories', False):
+                        tracker_path = get_discussion_condensation_tracker_file_path(
+                            context.discussion_id, api_key_hash=api_key_hash
                         )
-                    else:
-                        try:
-                            self.process_new_memory_chunks(text_chunks, hashed_chunks, rag_system_prompt, rag_prompt,
-                                                           discussion_id_workflow_config, context)
-                            # When regenerating after file deletion, seed the condensation tracker
-                            # with the latest memory hash so condensation starts fresh from here.
-                            if not file_exists and discussion_id_workflow_config.get('condenseMemories', False):
-                                tracker_path = get_discussion_condensation_tracker_file_path(context.discussion_id, api_key_hash=api_key_hash)
-                                last_hash = hashed_chunks[-1][1]
-                                write_condensation_tracker(tracker_path, {'lastCondensationHash': last_hash}, encryption_key=encryption_key)
-                                logger.info(
-                                    f"Memory file was regenerated from scratch. "
-                                    f"Seeded condensation tracker with latest hash for {context.discussion_id}."
-                                )
-                            self._condense_memories_already_locked(context.discussion_id, discussion_id_workflow_config, context)
-                        finally:
-                            lock.release()
+                        write_condensation_tracker(tracker_path, {'lastCondensationHash': hashed_chunks[-1][1]},
+                                                   encryption_key=encryption_key)
+                        logger.info("Seeded condensation tracker with latest hash for %s.", context.discussion_id)
+                    self._condense_memories_already_locked(context.discussion_id, discussion_id_workflow_config, context)
             else:
                 if not file_exists:
                     logger.info("Thresholds not met. Memory file does not exist; message threshold is disabled "
                                 "(consolidation mode). Only token threshold applies.")
                 else:
                     logger.info("Thresholds not met. No new memories will be generated this time.")
+        finally:
+            lock.release()
 
     def process_new_memory_chunks(self, chunks, hash_chunks, rag_system_prompt, rag_prompt, workflow_config,
-                                  context: ExecutionContext, chunks_per_memory=3):
+                                  context: ExecutionContext, chunks_per_memory=3) -> bool:
         """
         Processes new text chunks to generate and store file-based memories.
 
@@ -699,25 +779,33 @@ JSON Output:"""
             rag_prompt (str): The user prompt for the summarization LLM call.
             workflow_config (Dict): The configuration for this memory operation.
             context (ExecutionContext): The current workflow execution context.
-            chunks_per_memory (int): The number of chunks to process per memory generation.
+            chunks_per_memory (int): Retained for compatibility. Each source chunk gets one summary.
+
+        Returns:
+            bool: True if the entire batch was saved. Incomplete batches and
+                failed file updates remain eligible for the next memory check.
         """
-        all_chunks = "--ChunkBreak--".join(chunks)
-        result = self.perform_rag_on_memory_chunk(rag_system_prompt, rag_prompt, all_chunks, context, workflow_config,
-                                                  "--rag_break--", chunks_per_memory)
-        results = result.split("--rag_break--")
-        if len(results) != len(hash_chunks):
-            logger.warning(
-                "RAG result count (%d) does not match hash_chunks count (%d); "
-                "zip will truncate to the shorter list.",
-                len(results), len(hash_chunks)
-            )
+        results = self._summarize_memory_chunks(rag_system_prompt, rag_prompt, chunks, context, workflow_config)
+        count_matches = len(results) == len(hash_chunks)
+        if not count_matches:
+            logger.warning("Summary count (%d) does not match the input (%d).", len(results), len(hash_chunks))
+        if not count_matches or not all(
+                has_usable_memory(summary, context.messages, chunk)
+                for summary, (chunk, _) in zip(results, hash_chunks)):
+            report_degradation("File memory", "No usable summary. Keeping prior progress. Check the memory endpoint.")
+            return False
         replaced = [(summary, hash_code) for summary, (_, hash_code) in zip(results, hash_chunks)]
         api_key_hash = context.api_key_hash
         encryption_key = context.encryption_key
-        filepath = get_discussion_memory_file_path(context.discussion_id, api_key_hash=api_key_hash)
-        existing_chunks = read_chunks_with_hashes(filepath, encryption_key=encryption_key)
-        updated_chunks = existing_chunks + replaced
-        update_chunks_with_hashes(updated_chunks, filepath, mode="overwrite", encryption_key=encryption_key)
+        try:
+            filepath = get_discussion_memory_file_path(context.discussion_id, api_key_hash=api_key_hash)
+            existing_chunks = read_chunks_with_hashes(filepath, encryption_key=encryption_key)
+            updated_chunks = existing_chunks + replaced
+            update_chunks_with_hashes(updated_chunks, filepath, mode="overwrite", encryption_key=encryption_key)
+        except OSError:
+            report_degradation("File memory", "Cannot update the selected memory file. Check storage access.")
+            return False
+        return True
 
     def perform_rag_on_conversation_chunk(self, rag_system_prompt: str, rag_prompt: str, text_chunk: str,
                                           context: ExecutionContext) -> str:
@@ -757,22 +845,44 @@ JSON Output:"""
             context (ExecutionContext): The current workflow execution context.
             workflow_config (Dict): The specific configuration for this memory generation task.
             custom_delimiter (str): The delimiter to join the resulting summaries.
-            chunks_per_memory (int): The number of chunks to process per memory generation.
+            chunks_per_memory (int): Retained for compatibility. Each source chunk gets one summary.
 
         Returns:
-            str: A string of the generated summaries, joined by the custom delimiter.
+            str: Joined summaries, marked as capped if any part reached its output limit.
         """
-        chunks = text_chunk.split('--ChunkBreak--')
+        results = self._summarize_memory_chunks(rag_system_prompt, rag_prompt, text_chunk.split('--ChunkBreak--'),
+                                                context, workflow_config)
+        joined = custom_delimiter.join(results)
+        return CappedText(joined) if any(isinstance(part, CappedText) for part in results) else joined
+
+    def _summarize_memory_chunks(self, rag_system_prompt: str, rag_prompt: str, chunks: List[str],
+                                 context: ExecutionContext, workflow_config: Dict) -> List[str]:
+        """Keep chunk boundaries independent of literal separators in messages and summaries.
+
+        Args:
+            rag_system_prompt (str): System prompt template for direct generation.
+            rag_prompt (str): User prompt template for direct generation.
+            chunks (List[str]): Source chunks in conversation order.
+            context (ExecutionContext): Current discussion and workflow context.
+            workflow_config (Dict): Endpoint and optional memory workflow settings.
+
+        Returns:
+            List[str]: One summary per chunk in source order, with empty text for missing output.
+                An unreadable memory or summary file returns an empty list.
+        """
         api_key_hash = context.api_key_hash
         encryption_key = context.encryption_key
-        discussion_chunks = read_chunks_with_hashes(
-            get_discussion_memory_file_path(context.discussion_id, api_key_hash=api_key_hash),
-            encryption_key=encryption_key
-        )
+        try:
+            discussion_chunks = read_chunks_with_hashes(
+                get_discussion_memory_file_path(context.discussion_id, api_key_hash=api_key_hash),
+                encryption_key=encryption_key
+            )
+            chat_summary = self.memory_service.get_current_summary(
+                context.discussion_id, encryption_key=encryption_key, api_key_hash=api_key_hash)
+        except OSError:
+            report_degradation("File memory", "Cannot read memory or summary context. Check storage access.")
+            return []
         memory_chunks = extract_text_blocks_from_hashed_chunks(discussion_chunks)
-        chat_summary = self.memory_service.get_current_summary(context.discussion_id,
-                                                        encryption_key=context.encryption_key,
-                                                        api_key_hash=context.api_key_hash)
 
         endpoint_name = workflow_config.get('endpointName')
         preset_name = workflow_config.get('preset')
@@ -803,19 +913,21 @@ JSON Output:"""
                     api_key=context.api_key
                 )
             else:
-                system_prompt = rag_system_prompt.replace('[Memory_file]', current_memories.strip()).replace(
-                    '[Full_Memory_file]', full_memories.strip()).replace('[Chat_Summary]', chat_summary.strip())
-                prompt = rag_prompt.replace('[Memory_file]', current_memories.strip()).replace(
-                    '[Full_Memory_file]', full_memories.strip()).replace('[Chat_Summary]', chat_summary.strip())
-                result_chunk = self.process_single_chunk(chunk, prompt, system_prompt, temp_llm_context)
+                values = {'[Memory_file]': current_memories.strip(), '[Full_Memory_file]': full_memories.strip(),
+                          '[Chat_Summary]': chat_summary.strip(), '[TextChunk]': chunk}
+                result_chunk = self.process_single_chunk(
+                    chunk, fill_memory_prompt(rag_prompt, values), fill_memory_prompt(rag_system_prompt, values),
+                    temp_llm_context, chunk_included=True)
 
+            if not isinstance(result_chunk, str):
+                result_chunk = ""
             result_chunks.append(result_chunk)
             memory_chunks.append(result_chunk)
-        return custom_delimiter.join(result_chunks)
+        return result_chunks
 
     @staticmethod
     def process_single_chunk(chunk: str, workflow_prompt: str, workflow_system_prompt: str,
-                             context: ExecutionContext) -> str:
+                             context: ExecutionContext, *, chunk_included: bool = False) -> str:
         """
         Processes a single text chunk using a direct LLM call.
 
@@ -824,22 +936,27 @@ JSON Output:"""
             workflow_prompt (str): The user prompt template.
             workflow_system_prompt (str): The system prompt template.
             context (ExecutionContext): The execution context containing the LLM handler and variables.
+            chunk_included (bool): Whether the authored chunk placeholder was already filled.
 
         Returns:
             str: The raw string response from the LLM.
         """
         llm_handler = context.llm_handler
-        if not llm_handler or not llm_handler.llm:  # Added a check for the internal llm object
+        if not llm_handler or not llm_handler.llm:
             logger.error("LLM handler or its internal llm is not available in the context for process_single_chunk.")
             return ""
 
-        formatted_prompt = context.workflow_variable_service.apply_variables(workflow_prompt, context,
-                                                                             remove_all_system_override=True)
-        formatted_system_prompt = context.workflow_variable_service.apply_variables(workflow_system_prompt, context,
-                                                                                    remove_all_system_override=True)
+        # After direct substitution only authored variables may still contain a chunk template.
+        variables = context.workflow_variable_service
+        memory_args = {"text_chunk": chunk} if chunk_included else {}
+        formatted_prompt = variables.apply_variables(workflow_prompt, context, remove_all_system_override=True,
+                                                     **memory_args)
+        formatted_system_prompt = variables.apply_variables(workflow_system_prompt, context,
+                                                            remove_all_system_override=True, **memory_args)
 
-        formatted_prompt = formatted_prompt.replace('[TextChunk]', chunk)
-        formatted_system_prompt = formatted_system_prompt.replace('[TextChunk]', chunk)
+        if not chunk_included:
+            formatted_prompt = formatted_prompt.replace('[TextChunk]', chunk)
+            formatted_system_prompt = formatted_system_prompt.replace('[TextChunk]', chunk)
 
         if not llm_handler.takes_message_collection:
             return llm_handler.llm.get_response_from_llm(
@@ -913,7 +1030,7 @@ JSON Output:"""
         if memories_before_condensation is None:
             return
 
-        lock = _get_condensation_lock(discussion_id)
+        lock = _get_condensation_lock(discussion_id, context.api_key_hash)
         if not lock.acquire(blocking=False):
             logger.info(f"Condensation already in progress for {discussion_id}. Skipping.")
             return
@@ -1003,9 +1120,8 @@ JSON Output:"""
 
         system_prompt = workflow_config.get('condenseMemoriesSystemPrompt', default_system_prompt)
         prompt = workflow_config.get('condenseMemoriesPrompt', default_prompt)
-        prompt = prompt.replace('[MemoriesToCondense]', combined_text)
-        prompt = prompt.replace('[Memories_Before_Memories_to_Condense]', preceding_text)
-        system_prompt = system_prompt.replace('[Memories_Before_Memories_to_Condense]', preceding_text)
+        values = {'[MemoriesToCondense]': combined_text, '[Memories_Before_Memories_to_Condense]': preceding_text,
+                  '[TextChunk]': combined_text}
 
         endpoint_name = workflow_config.get(
             'condenseMemoriesEndpointName',
@@ -1030,14 +1146,12 @@ JSON Output:"""
         temp_context = dc_replace(context, llm_handler=llm_handler, config=workflow_config)
 
         condensed_text = self.process_single_chunk(
-            combined_text, prompt, system_prompt, temp_context
+            combined_text, fill_memory_prompt(prompt, values), fill_memory_prompt(system_prompt, values),
+            temp_context, chunk_included=True
         )
 
-        if not condensed_text or not condensed_text.strip():
-            logger.error(
-                f"LLM returned empty response for memory condensation on {discussion_id}. "
-                f"Preserving original memories."
-            )
+        if not has_usable_memory(condensed_text, context.messages):
+            report_degradation("Memory condensation", "No usable update. Keeping the original memories.")
             return
 
         # Assign the final hash of the batch so the tracker can locate this condensed entry

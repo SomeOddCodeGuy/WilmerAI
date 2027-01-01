@@ -16,17 +16,22 @@ The core LLM-calling node. Assembles a prompt, sends it to an endpoint, returns 
 | `preset` | String | required | Generation preset name or endpoint with embedded preset samplers. **[limited var]** |
 | `systemPrompt` | String | required | System prompt. **[var]** |
 | `prompt` | String | required | User prompt. If empty, falls back to sending recent messages directly. **[var]** |
-| `lastMessagesToSendInsteadOfPrompt` | Int | 5 | When `prompt` is empty, how many recent turns to send. |
+| `lastMessagesToSendInsteadOfPrompt` | Int | 5 | Recent messages sent for an empty prompt. For authored prompts, controls image lookback independently of XML dialogue. |
 | `lastMessagesToSendInsteadOfPromptMaxTokenSize` | Int | optional | Estimated-token ceiling on the last-N window (only when `prompt` is empty); trims the selected turns newest-first to this budget. Scaled by `wilmerContextEstimationLevel` when `clampPromptToContextWindow` is on. Largely subsumed by the clamp when enabled. |
 | `maxResponseSizeInTokens` | Int/String | 400 | Max tokens to generate. **[limited var]** |
 | `maxContextTokenSize` | Int | 4096 | Max context window size. |
-| `returnToUser` | Bool | false | Override: force this node to be the responder. |
+| `is_responder` | Bool | false | Select an early responder. The first selected node wins. `returnToUser` is the legacy alias. |
 | `jinja2` | Bool | false | Enable Jinja2 templating in prompt/systemPrompt. |
 | `acceptImages` | Bool | false | Pass images to the LLM. An endpoint with `backendSupportsImages: false` overrides this and receives text only. |
 | `maxImagesToSend` | Int | 0 | Limit images sent (0 = no limit). **[limited var]** |
 | `allowTools` | Bool | false | Forward frontend tool definitions to the LLM. Only useful on responder. |
-| `appendNativeToolExchange` | Bool | false | Authored-prompt nodes: deliver the trailing assistant `tool_calls` + `role:"tool"` exchange as native messages after the authored prompt (excluded from the text transcript). Responders pair it with `allowTools`; internal planners may use it with `allowTools: false` to inspect native history without receiving tool definitions. Inert on collection-mode nodes, completions backends, and endpoints with `backendSupportsToolTurns: false`. |
-| `lowercaseToolCallFunctionNames` | Bool | false | Lowercase tool call function names in LLM responses. Fixes local models that produce `Glob` instead of `glob`. |
+| `toolHistoryMode` | String | `legacy` | Set to `variables` with a nonempty authored prompt to use XML history. Suppresses native tool appending. |
+| `serializeConversation` | Boolean | `false` | Required as `true` in variables mode. |
+| `maxMessagesInConversation` | Integer | Unset | Optional positive source-position limit for XML history. The latest user request has priority. |
+| `toolHistoryWindow` | Object | Last user turn | Use `{"mode":"last_n_user_messages","count":2}` for the latest two user turns. Set `"count": 0` inside this object to omit tool records. |
+| `maxEstimatedToolHistoryTokens` | Integer | `16000` | Estimated cap on linked tool records. Zero omits them. |
+| `appendNativeToolExchange` | Bool | false | In legacy mode, moves the trailing assistant tool call and its results out of the text transcript and appends them as native messages after the authored prompt. Works independently of `allowTools`. Ignored in variables mode, on collection-mode nodes, on text completions backends and on endpoints with `backendSupportsToolTurns: false`. |
+| `lowercaseToolCallFunctionNames` | Bool | false | Lowercase tool call names in responses, except when the client pins a function. |
 | `structuredOutputFile` | String | none | Grammar-constrain this node's output to a JSON Schema from `Configs/StructuredOutputs/` (backend must declare a `structuredOutput` mechanism in its ApiType). Enforcement depends on backend and schema support; validate the returned JSON and required fields before using it. Describe the shape in the prompt too. |
 | `addDiscussionIdTimestampsForLLM` | Bool | false | Inject timestamps into messages. |
 | `useRelativeTimestamps` | Bool | false | Use relative timestamps ("5 min ago") instead of absolute. |
@@ -43,7 +48,7 @@ The core LLM-calling node. Assembles a prompt, sends it to an endpoint, returns 
 | `insertedUserTurnText` | String | "Continue." | Text for synthetic user turns. |
 | `nMessagesToIncludeInVariable` | Int | 5 | Controls `{chat_user_prompt_n_messages}` count. |
 | `estimatedTokensToIncludeInVariable` | Int | 2048 | Token budget for `{chat_user_prompt_estimated_token_limit}`. |
-| `minMessagesInVariable` | Int | 5 | Min messages for `{chat_user_prompt_min_n_max_tokens}`. |
+| `minMessagesInVariable` | Int | 5 | Minimum for `{chat_user_prompt_min_n_max_tokens}` and XML dialogue. A known endpoint clamp can reduce the XML minimum. |
 | `maxEstimatedTokensInVariable` | Int | 2048 | Token budget for expansion beyond min messages. |
 
 When `prompt` is empty, the node sends the raw conversation (last N messages) to the LLM. This is how you do
@@ -78,9 +83,9 @@ Branches to different sub-workflows based on a variable's value.
 | `workflowUserFolderOverride` | String | User folder to load workflow from. Use `_common` for shared. |
 | `returnToUser` | Bool | If true, output goes to user. |
 
-**Important:** If the resolved `conditionalKey` does not match any entry in `conditionalWorkflows` and neither a
-`"Default"` key nor `UseDefaultContentInsteadOfWorkflow` is defined, the node will error at runtime. Always include
-at least one fallback: either a `"Default"` workflow or `UseDefaultContentInsteadOfWorkflow` (use `""` for a no-op).
+**Important:** A missing, null or blank workflow name counts as no match. Provide non-null
+`UseDefaultContentInsteadOfWorkflow` (use `""` for a no-op) or a nonblank `"Default"` workflow name.
+An unmatched route without either fallback raises a configuration error before loading a child workflow.
 
 ---
 
@@ -90,7 +95,7 @@ Executes another workflow file as a child. Child runs in isolated context.
 
 | Property | Type | Description |
 |---|---|---|
-| `workflowName` | String | Filename of child workflow (without `.json`). Static, no variables. |
+| `workflowName` | String | Required nonblank child workflow name (without `.json`). Static, no variables. |
 | `scoped_variables` | Array | Values passed to child as `{agent1Input}`, `{agent2Input}`, etc. **[var]** |
 | `workflowUserFolderOverride` | String | User folder to load from. `_common` for shared. |
 | `returnToUser` | Bool | If true, child's final output goes to user. |
@@ -175,13 +180,15 @@ recent tail of an unbounded log to an LLM.
 
 ## SaveCustomFile
 
-Writes content to a text file. Creates parent directories if needed.
+**Experimental.** Writes plaintext and creates parent directories if needed. Back up existing data before use.
+Keep model output out of `filepath`. See [SaveCustomFile](../User_Documentation/Setup/Workflow_Details/Nodes/SaveCustomFile.md).
 
 | Property | Type | Description |
 |---|---|---|
 | `filepath` | String | Path to save to. **[var]** Use `{Discussion_Directory}` for discussion state; supports `{YYYY_MM_DD}` and other variables. |
-| `content` | String | Content to write. **[var]** |
-| `mode` | String | Optional: `"overwrite"` (default) or `"append"` (adds to end of file, creating it if missing). |
+| `content` | String | Content to write. Required for `overwrite`, `append` and `replace`. **[var]** |
+| `mode` | String | `overwrite` (default), `append`, `replace`, `remove` or `trim`. |
+| `find` | String | Required by `replace` (every occurrence) and `remove` (every matching line). |
 
 ---
 
@@ -198,7 +205,8 @@ Returns a hardcoded string. No LLM call. Can stream if set as responder.
 
 ## ImageProcessor
 
-Sends user-provided images to a vision LLM and returns text descriptions.
+Sends images to a vision LLM and returns text descriptions. Without caching, every image in the supplied
+history is eligible, including images from earlier turns and tool results.
 
 | Property | Type | Description |
 |---|---|---|
@@ -208,7 +216,21 @@ Sends user-provided images to a vision LLM and returns text descriptions.
 | `prompt` | String | User prompt for the vision LLM. **[var]** |
 | `addAsUserMessage` | Bool | If true, injects description into conversation history. |
 | `message` | String | Template for injected message. Must contain `[IMAGE_BLOCK]` placeholder. **[var]** |
-| `saveVisionResponsesToDiscussionId` | Bool | If true, caches vision responses per-discussion to avoid redundant LLM calls. When true with `addAsUserMessage`, descriptions are injected per-message instead of aggregated. Default: false. |
+| `saveVisionResponsesToDiscussionId` | Bool | Default false. With a nonblank discussion ID, store generated captions by message hash. With `addAsUserMessage`, insert descriptions beside each source. |
+| `maintenanceFailurePolicy` | String | Vision request errors propagate by default. Set `"optional"` to continue with available captions. |
+| `visionScanMessageLimit` | Int | Number of recent messages eligible for new vision calls when caching. Default 20. |
+
+The cache stores generated descriptions by hash only when every image in a message has a complete, nonblank caption.
+Capped descriptions can still be used this turn. A malformed or unreadable cache is bypassed and left
+unchanged. A linked description can follow a uniquely matched source after the frontend drops its
+attachment. For tool results, include the original user request and call with its name, arguments
+and ID when available. A result without an ID needs an unambiguous tool name in the preceding
+assistant message. Replacing a request image can invalidate the linked tool description even when
+the text is unchanged. Send both images to establish a new link. When both images are omitted,
+Wilmer can reuse both descriptions if it can verify the saved request image link. Keep the source
+in the responding node's context. Older entries without a source link require a matching image
+once to establish it. Without `addAsUserMessage`, the cached path returns descriptions
+only from the last ten messages.
 
 ---
 
@@ -233,7 +255,8 @@ Acquires a named lock. If the lock is already held, the workflow terminates imme
 |---|---|---|
 | `workflowLockId` | String | Unique lock identifier. Same ID = same lock. |
 
-Place after the responder node and before long-running tasks (e.g., memory generation).
+A busy lock after the responder can prevent a buffered reply from reaching the client.
+See [file memory coordination](5_Workflow_Memory.md#running-multiple-memory-systems-together).
 
 ---
 
@@ -311,7 +334,7 @@ Issues an HTTP request via Python Requests (default) or the system curl executab
 | `body` | String | None | Raw request body. **[var]** |
 | `timeout` | Number | 30 | Positive timeout in seconds. Requests uses a per-phase timeout; curl uses connection and total-transfer timeouts. |
 | `outputFormat` | String | `"text"` | `"text"`, `"json"` (re-serialized), `"full"` (status/headers/body envelope), or `"html-stripped"`. |
-| `onError` | String | `"raise"` | `"raise"` aborts on failure; `"return"` emits an error payload to branch on. |
+| `onError` | String | `"raise"` | `"raise"` aborts on failure; `"return"` provides an error for branching. A curl timeout without a response is suppressed as a direct reply. |
 | `proxy` | String | None | Proxy URL for both HTTP and HTTPS; supported schemes depend on the transport. **[var]** |
 | `caBundle` | String | None | Custom CA bundle path. **[var]** |
 | `verify` | Bool | true | Enables TLS verification. False disables verification and takes precedence over `caBundle`. |
@@ -324,8 +347,9 @@ Issues an HTTP request via Python Requests (default) or the system curl executab
 
 ## WebPageFetch
 
-Retrieves one ordinary public webpage with publisher-cautious defaults. It is GET-only, bodyless, headerless,
-stateless, does not retry, and does not load page subresources. Use `WebFetch` for APIs, JSON handling, custom headers,
+Retrieves one ordinary public webpage with publisher-cautious defaults. It sends a GET without a request body or
+caller-supplied headers. The client sends its own headers and keeps pacing and robots state in memory.
+It does not retry or load page subresources. Use `WebFetch` for APIs, JSON handling, custom headers,
 authentication, bodies, methods other than GET, or curl. See `Nodes/WebPageFetch.md` for the complete robots, pacing,
 limits, identity, and security behavior.
 
@@ -397,7 +421,7 @@ variable-substituted. See `Nodes/CurlCommand.md` for the security notes (curl ca
 | `args` | Array of Strings | required | curl arguments; `curl` is prepended automatically. Each element supports **[var]**. |
 | `timeout` | Number | 30 | Process timeout in seconds (must be a positive number). |
 | `outputFormat` | String | `"stdout"` | `"stdout"`, `"stdout+stderr"`, or `"full"` (JSON envelope with returncode). |
-| `onError` | String | `"raise"` | `"raise"` aborts on non-zero exit/timeout; `"return"` emits the result/error. |
+| `onError` | String | `"raise"` | `"raise"` aborts on non-zero exit/timeout. `"return"` emits the result for later nodes. A timeout is suppressed as a direct reply. |
 | `proxy` | String | None | Proxy URL; prepended as `-x <proxy>`. **[var]** |
 | `maxResponseBytes` | Int | 10485760 | Injects curl `--max-filesize <bytes>` unless the author already set one. `0` disables injection. |
 | `blockOptionInjection` | Bool | false | When true, rejects an `args` element that resolves (via substitution) to a leading-`-` value (curl option) or leading-`@` value (`@file` data read, e.g. `-d @/etc/passwd`) unless its template literally started with that character (blocks curl-option and local-file-read injection from untrusted variables; prefer `--data-raw` for variable-fed bodies). |
@@ -406,8 +430,8 @@ variable-substituted. See `Nodes/CurlCommand.md` for the security notes (curl ca
 
 ## MCPToolCall
 
-Deterministically invokes a single tool on a named MCP server (the LLM is not in the loop). The server, tool, and
-arguments are chosen by the workflow author.
+Invokes one configured tool on a named MCP server. Keep the server and tool names under workflow
+author control. Review any variable inputs before sending them as arguments.
 
 | Property | Type | Default | Description |
 |---|---|---|---|
@@ -415,12 +439,13 @@ arguments are chosen by the workflow author.
 | `tool` | String | required | The MCP tool to invoke. **[var]** |
 | `arguments` | Object | `{}` | Tool arguments; string values support **[var]**. |
 | `timeout` | Number | 30 | Overall timeout in seconds (bounds connect + initialize + call; must be positive). |
-| `onError` | String | `"raise"` | `"raise"` aborts on failure; `"return"` emits the error string. |
+| `onError` | String | `"raise"` | `"raise"` aborts on failure. `"return"` makes the error available to later nodes and suppresses it as a direct reply. |
 
 ## ConversationChunkProcessor
 
 Runs a child workflow once per complete chunk of new conversation messages. Required workflowName selects the child;
 chunkSize controls the group size, lookbackMessages withholds the freshest tail, and scoped_variables follow the
 chunk text as child inputs. Use Discussion_Directory for cursorDirectory and mutable returnFile paths.
-The cursor records one last-message hash per completed chunk. See the
+The cursor records one last-message hash per completed chunk. Run `QualityMemory` before file writes and other
+actions so a failed memory update can leave the group pending for a later request. See the
 [complete node guide](../User_Documentation/Setup/Workflow_Details/Nodes/ConversationChunkProcessor.md).

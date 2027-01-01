@@ -59,7 +59,7 @@ For each `Category Key`, the value is a nested JSON object containing the follow
 
 #### **Example Routing File**
 
-Filename: `assistantSingleModelCategoriesConfig.json`
+Filename: `topicCategoriesConfig.json`
 
 Annotated JSON example. Remove comments before saving it as a configuration file.
 

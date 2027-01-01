@@ -1,3 +1,4 @@
+# Middleware/workflows/handlers/impl/extension_node_helpers.py
 """Shared extension-node validation and output helpers.
 
 Validation errors include the node name so configuration failures identify
@@ -8,6 +9,10 @@ from typing import Any, FrozenSet
 
 from Middleware.utilities.streaming_utils import stream_static_content
 from Middleware.workflows.models.execution_context import ExecutionContext
+
+
+class WorkflowErrorText(str):
+    """An error result for authored workflow branches, excluded from direct chat replies."""
 
 
 def validate_timeout(value: Any, node_name: str) -> float:

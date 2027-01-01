@@ -38,10 +38,11 @@ conversational agents.
   vector database for keyword-based retrieval.
 * **Dynamic Tool Use:** Integrates external tools, APIs, and custom Python scripts directly into workflows, allowing for
   capabilities like Retrieval-Augmented Generation (RAG) and API interactions.
-* **Tool Calling & Structured Output:** OpenAI-style tool passthrough with native multi-round tool-loop delivery
-  (`appendNativeToolExchange`), grammar-enforced tool calls on demanded `tool_choice` via per-ApiType
-  structured-output mechanisms, and author-declared JSON Schema constraints on any node's output
-  (`structuredOutputFile`). See `Features_And_Packages/Workflows.md` (Data Flow steps 3a-3c) and the user doc
+* **Tool Calling & Structured Output:** The client supplies tool definitions and decides which calls to execute.
+  Authored prompts can use XML history (`toolHistoryMode: "variables"`) or append a native exchange in
+  legacy mode (`appendNativeToolExchange`). Compatible chat backends can receive a schema for a demanded
+  tool call or an author-supplied schema (`structuredOutputFile`). See `Features_And_Packages/Workflows.md`
+  (Data Flow steps 3a-3c) and the user doc
   `Core_Features/Tool_Calling_And_Structured_Output.md`.
 * **Streaming Responses:** Natively supports both streaming (`stream=true`) and single-block (`stream=false`) responses
   from responder nodes.
@@ -107,6 +108,8 @@ registered. It validates and maps the model allowlist, then relays the request t
 
 ## 3\. Directory Breakdown
 
+The tree shows selected files and directories.
+
 ```plaintext
 WilmerAI
 │
@@ -161,6 +164,8 @@ WilmerAI
 │   │   └── sampler_translation.py
 │   ├── models/
 │   │   ├── __init__.py
+│   │   ├── conversation_message.py
+│   │   ├── generated_text.py
 │   │   └── llm_handler.py
 │   ├── wilmer_proxy/
 │   │   ├── __init__.py
@@ -170,11 +175,13 @@ WilmerAI
 │   │   ├── __init__.py
 │   │   ├── cancellation_service.py
 │   │   ├── embedding_service.py
+│   │   ├── idempotency_service.py
 │   │   ├── llm_dispatch_service.py
 │   │   ├── llm_service.py
 │   │   ├── locking_service.py
 │   │   ├── memory_service.py
 │   │   ├── prompt_categorization_service.py
+│   │   ├── prompt_history_service.py
 │   │   ├── response_builder_service.py
 │   │   ├── timestamp_service.py
 │   │   └── web_page_fetch_service.py
@@ -192,6 +199,7 @@ WilmerAI
 │   │   ├── search_utils.py
 │   │   ├── sensitive_logging_utils.py
 │   │   ├── streaming_utils.py
+│   │   ├── structured_output_utils.py
 │   │   ├── text_utils.py
 │   │   ├── vector_db_utils.py
 │   │   └── vector_math_utils.py
@@ -276,7 +284,16 @@ WilmerAI
 │   │   ├── test_instance_global_variables.py
 │   │   └── test_launch_arguments.py
 │   ├── integration/
-│   │   └── test_nested_workflow_cancellation.py
+│   │   ├── conftest.py
+│   │   ├── test_discussion_captions.py
+│   │   ├── test_example_history.py
+│   │   ├── test_memory_maintenance.py
+│   │   ├── test_memory_source_retention.py
+│   │   ├── test_nested_workflow_cancellation.py
+│   │   ├── test_project_manager.py
+│   │   ├── test_response_limits.py
+│   │   ├── test_tabletop_game_master.py
+│   │   └── test_vector_chunk_progress.py
 │   ├── llmapis/
 │   │   ├── conftest.py
 │   │   ├── handlers/
@@ -315,6 +332,11 @@ WilmerAI
 │   │   ├── test_backfill_embeddings.py
 │   │   ├── test_install_requirements.py
 │   │   └── test_launch.py
+│   ├── unit/
+│   │   ├── services/
+│   │   │   └── test_prompt_history_service.py
+│   │   ├── test_buffered_tool_limits.py
+│   │   └── test_discussion_progress.py
 │   ├── utilities/
 │   │   ├── test_config_utils.py
 │   │   ├── test_datetime_utils.py
@@ -332,17 +354,7 @@ WilmerAI
 │   │   ├── test_text_utils.py
 │   │   ├── test_vector_db_utils.py
 │   │   └── test_vector_math_utils.py
-│   ├── workflow_python_scripts/
-│   │   └── _isevendays_mcp_scripts/
-│   │       ├── test_ensure_system_prompt.py
-│   │       ├── test_mcp_prompt_utils.py
-│   │       ├── test_mcp_service_discoverer.py
-│   │       ├── test_mcp_tool_executor.py
-│   │       ├── test_mcp_workflow_integration.py
-│   │       ├── test_sanitize_llm_response.py
-│   │       └── test_workflow_utils.py
 │   ├── workflows/
-│   │   ├── test_game_discussion_paths.py
 │   │   ├── test_shipped_config_integrity.py
 │   │   ├── test_shipped_workflow_state_isolation.py
 │   │   ├── handlers/
@@ -522,12 +534,10 @@ older environments, and failure behavior. Supported application parameters inclu
 * `--DiscussionDirectory`: Override directory for per-discussion data files (memories, summaries, vector DBs). Takes
   precedence over the `discussionDirectory` user config setting. Default: `{PublicDirectory}/DiscussionIds/`.
 
-When `--PublicDirectory` is set, all runtime files that WilmerAI creates (logs, lock databases, per-discussion data)
-live in sibling subfolders under that directory by default, so a shared install never writes back into the project
-tree. Configs and runtime data are peers under `Public/`; runtime data never lives inside `Configs/`. For backwards
-compatibility, if pre-refactor data is found at the legacy locations (`{project_root}/Public/DiscussionIds/`,
-`./WilmerDb.<user>.sqlite`, `{project_root}/Public/{id}_vector_memory.db`), WilmerAI keeps reading and writing to the
-legacy location; no automatic migration is performed.
+By default, logs, lock databases and per-discussion data use directories alongside `Configs/` under
+`--PublicDirectory`. Check existing installations before relocating data. WilmerAI can continue reading
+and writing legacy files in `{project_root}/Public/DiscussionIds/`, `./WilmerDb.<user>.sqlite` or
+`{project_root}/Public/{id}_vector_memory.db`. Changing the root does not migrate those files.
 
 ### **`server.py`**
 
@@ -569,8 +579,8 @@ backlog at once. See `Features_And_Packages/Memories.md`.
 
 * **Responder vs. Non-Responder Nodes**: Each workflow can have only one **responder** node, whose output is sent to the
   user. All other nodes are **non-responders**; their output is captured internally as a variable for use by later
-  nodes. The responder does not have to be the last node; this allows for cleanup tasks (like memory generation) to
-  occur after the user has received their response.
+  nodes. A workflow can run additional nodes after generating its reply. Non-streaming responses
+  wait for those nodes to finish.
 
 * **`discussionId`**: This ID, provided by the user, is the key that enables all persistent, stateful features like
   conversation memory. If absent, features that rely on it are disabled or fall back to stateless operations.
@@ -580,14 +590,16 @@ backlog at once. See `Features_And_Packages/Memories.md`.
   `post_process_llm_output` (for non-streaming) and the `$StreamingResponseHandler$` (for streaming) to ensure
   consistent behavior.
 
-* **Per-User Encryption & Directory Isolation**: When an `Authorization: Bearer <key>` header is present, all
-  built-in discussion paths use a hash-based subdirectory. With `encryptUsingApiKey: true`, supported JSON and state
-  document files are encrypted with Fernet; SQLite and custom workflow text files remain plaintext.
+* **Experimental encryption and directory isolation.** When an `Authorization: Bearer <key>` header is present,
+  built-in discussion paths use a hash-based subdirectory. Back up existing data independently before enabling
+  `encryptUsingApiKey`. With both settings, Wilmer encrypts supported JSON and built-in state documents on write.
+  SQLite databases and custom workflow text files remain plaintext.
   The API key is extracted at the API handler layer, threaded through the entire call chain via the `api_key` parameter,
   and stored on the `ExecutionContext`. Consumers derive the encryption key and directory hash locally using helpers in
-  `encryption_utils.py`. Built-in content logging and shipped MCP helper diagnostics honor the request redaction
+  `encryption_utils.py`. Built-in content logging and native MCP diagnostics honor the request redaction
   context via `sensitive_logging_utils.py`; custom Python modules must use those helpers too. Without an API key,
-  paths are unkeyed and files are plaintext. `redactLogOutput` can enable redaction independently. See `Encryption.md`.
+  new writes use unkeyed storage without encryption. Existing encrypted files still require the original key and
+  workflow selection. `redactLogOutput` can enable redaction independently. See `Encryption.md`.
 
 -----
 

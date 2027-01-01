@@ -1,4 +1,5 @@
 # Middleware/services/idempotency_service.py
+"""Track in-flight request keys within the current process."""
 
 import threading
 import time
@@ -9,21 +10,11 @@ from Middleware.utilities.sensitive_logging_utils import get_sensitive_logger
 
 logger = get_sensitive_logger(__name__)
 
-# Upper bound on how many logical requests can be tracked in flight at once.
-# The map normally shrinks as requests finish (release() removes their entry),
-# so this cap only bites under an abnormal flood of distinct keys: a hostile
-# or buggy client that never lets requests complete. When the cap is exceeded
-# the oldest entry is evicted (LRU); losing an entry only means a later
-# duplicate of that one request would not be cancelled promptly, degrading to
-# the streaming layer's own disconnect detection.
+# Eviction drops the binding without cancelling the underlying request.
 MAX_IN_FLIGHT_KEYS = 1024
 
-# Backstop TTL for in-flight entries whose release() never fired (a bug or a
-# hard process fault between admission and teardown). A well-behaved request
-# removes its own entry when its response completes or errors out, so this only
-# prunes leaked entries. It is set well above any realistic single-generation
-# wall-clock time so a legitimately long-running request is never pruned out
-# from under a duplicate that could arrive while it is still generating.
+# Registration prunes old entries, including any unusually long-running
+# requests. A retry can only displace an attempt that is still registered.
 IN_FLIGHT_TTL_SECONDS = 900
 
 class IdempotencyService:
@@ -31,12 +22,8 @@ class IdempotencyService:
     A thread-safe singleton that tracks in-flight logical requests by their
     client-supplied idempotency key.
 
-    The chat client sends the same ``X-Idempotency-Key`` value across every
-    retry of one logical request, and only ever retries after an attempt failed
-    before its response began. This service lets Wilmer detect that a newly
-    arrived request carries the key of an attempt that is still running
-    downstream, so the caller can cancel the orphaned original and serve the
-    new arrival fresh instead of double-generating on a single-slot backend.
+    A repeated key lets the caller request cancellation of the earlier attempt.
+    The registry cannot tell whether the original client has disconnected.
 
     The registry maps ``key -> request_id`` (with a reverse ``request_id -> key``
     index for cleanup) and is bounded in both size (LRU cap) and age (TTL
@@ -113,13 +100,8 @@ class IdempotencyService:
         Registers a request under an idempotency key, returning any displaced
         in-flight request that the caller should cancel.
 
-        If the key is already bound to a different, still-in-flight request, that
-        original's client has (by the client contract) already disconnected, so
-        its request_id is returned as the "displaced" one and the key is rebound
-        to the new request. The caller is responsible for cancelling the
-        displaced request via the CancellationService; this service intentionally
-        does not reach into cancellation itself, keeping the two concerns
-        independent and separately testable.
+        Rebinding a key returns the previous request ID. The caller is responsible
+        for requesting cancellation through the CancellationService.
 
         Args:
             key (str): The client-supplied idempotency key. A falsy key is

@@ -1,4 +1,5 @@
-# /Middleware/workflows/managers/workflow_variable_manager.py
+# Middleware/workflows/managers/workflow_variable_manager.py
+"""Resolve workflow variables and preserve output limits on substituted text."""
 
 import logging
 import re
@@ -9,7 +10,9 @@ from typing import Dict, Any, List
 import jinja2
 from jinja2 import meta
 
+from Middleware.models.generated_text import CappedText
 from Middleware.services.memory_service import MemoryService
+from Middleware.services.prompt_history_service import history_variables
 from Middleware.services.timestamp_service import TimestampService
 from Middleware.utilities.config_utils import (
     get_chat_template_name, get_separate_conversation_in_variables,
@@ -37,38 +40,77 @@ from Middleware.utilities.sensitive_logging_utils import get_sensitive_logger
 
 logger = get_sensitive_logger(__name__)
 
-def _references_discussion_directory(prompt: str, jinja: bool = False) -> bool:
+
+def _references_variable(prompt: str, names: set[str], jinja: bool = False) -> bool:
     """Parse references using the same template language as the caller.
 
     Args:
         prompt (str): Template being resolved.
+        names (set[str]): Root variable names to check.
         jinja (bool): Whether the node uses Jinja rather than standard formatting.
 
     Returns:
-        bool: Whether the reserved directory is referenced.
+        bool: Whether the template references any of these variables.
     """
     if not prompt:
         return False
     if jinja:
         try:
-            return "Discussion_Directory" in meta.find_undeclared_variables(
-                jinja2.Environment().parse(prompt))
+            return not names.isdisjoint(meta.find_undeclared_variables(jinja2.Environment().parse(prompt)))
         except jinja2.TemplateSyntaxError:
             # Malformed templates must not turn a reserved path into an empty root.
-            return bool(re.search(r"\bDiscussion_Directory\b", prompt))
+            return any(re.search(rf"\b{re.escape(name)}\b", prompt) for name in names)
     pending = [prompt]
     try:
         while pending:
             for _, field, specification, _ in Formatter().parse(pending.pop()):
                 if field is not None:
-                    if re.split(r"[.\[]", field, maxsplit=1)[0] == "Discussion_Directory":
+                    if re.split(r"[.\[]", field, maxsplit=1)[0] in names:
                         return True
                     if specification:
                         pending.append(specification)
     except ValueError:
         # Leave rendering errors to the formatter without weakening directory scoping.
-        return bool(re.search(r"\bDiscussion_Directory\b", prompt))
+        return any(re.search(rf"\b{re.escape(name)}\b", prompt) for name in names)
     return False
+
+
+def _references_tool_results(template: str | None, variables: dict, jinja: bool) -> bool:
+    """Check an authored template and its single nested formatting pass for tool records.
+
+    Args:
+        template (str | None): Prompt or system prompt, if supplied.
+        variables (dict): Values available before history and escaped agent data are inserted.
+        jinja (bool): Whether the node uses single-pass Jinja rendering.
+
+    Returns:
+        bool: Whether the template references the tool evidence variable.
+    """
+    if not template or '{' not in template:
+        return False
+    names = {'tool_call_results'}
+    if jinja:
+        return _references_variable(template, names, jinja=True)
+
+    # Either prompt can introduce the field through a configured value. Inspect
+    # only referenced values, without rendering the history or evaluating attributes.
+    formatter = Formatter()
+    nested = []
+    try:
+        for literal, field, _, _ in formatter.parse(template):
+            if field == 'tool_call_results':
+                return True
+            nested.append(literal)
+            if field and re.fullmatch(r"[^.\[]+(?:\[[^\]]+\])*", field):
+                try:
+                    value, _ = formatter.get_field(field, (), variables)
+                except (LookupError, TypeError):
+                    continue
+                if isinstance(value, str):
+                    nested.append(value)
+    except ValueError:
+        return False
+    return _references_variable(''.join(nested), names)
 
 
 class WorkflowVariableManager:
@@ -182,7 +224,7 @@ class WorkflowVariableManager:
             return prompt
 
     def apply_variables(self, prompt: str, context: ExecutionContext,
-                        remove_all_system_override=None) -> str:
+                        remove_all_system_override=None, *, text_chunk: str | None = None) -> str:
         """
         Applies all available variables to a prompt string.
 
@@ -194,23 +236,67 @@ class WorkflowVariableManager:
             prompt (str): The prompt string containing placeholders.
             context (ExecutionContext): The central object with all runtime data.
             remove_all_system_override (Any): An override flag for system message removal logic.
+            text_chunk (str | None): Literal source for [TextChunk] in authored variables.
+                The default None leaves those markers unchanged.
 
         Returns:
-            str: The fully resolved prompt string.
+            str: Resolved text, retaining the limit marker on substituted agent text.
+
+        Raises:
+            ValueError: Invalid XML history settings, a missing required discussion ID
+                or an invalid format specification.
         """
-        variables = self.generate_variables(context, remove_all_system_override, prompt=prompt)
+        memory_args = {"text_chunk": text_chunk} if text_chunk is not None else {}
+        variables = self.generate_variables(context, remove_all_system_override, prompt=prompt, **memory_args)
+        limited = {key for source in (context.agent_outputs, context.agent_inputs) if source
+                   for key, value in source.items() if isinstance(value, CappedText)}
+        capped = isinstance(prompt, CappedText)
 
         if context.config is not None and context.config.get('jinja2', False):
-            environment = jinja2.Environment()
+            def track_output(value):
+                """Track only values rendered by the selected Jinja branch.
+
+                Args:
+                    value (Any): Expression result before rendering.
+
+                Returns:
+                    Any: The original value.
+                """
+                nonlocal capped
+                capped |= isinstance(value, CappedText)
+                return value
+
+            for key in limited:
+                variables[key] = CappedText(variables[key])
+            environment = jinja2.Environment(finalize=track_output if limited else None)
+            if limited:
+                trim = environment.filters["trim"]
+
+                def trim_output(value, chars=None):
+                    """Keep the limit marker through Jinja's trim filter.
+
+                    Args:
+                        value (Any): Value selected by the template.
+                        chars (str | None): Optional characters to strip.
+
+                    Returns:
+                        str: Trimmed text with the same completion status.
+                    """
+                    text = trim(value, chars)
+                    return CappedText(text) if isinstance(value, CappedText) else text
+
+                environment.filters["trim"] = trim_output
             template = environment.from_string(prompt)
             variables['messages'] = context.messages
-            return return_brackets_in_string(template.render(**variables))
+            result = template.render(**variables)
         else:
             variables['messages'] = context.messages
             # Using str.format() can error if the prompt contains unused jinja syntax
             # This is a simple safeguard.
             try:
                 result = prompt.format(**variables)
+                if limited and _references_variable(prompt, limited):
+                    capped = True
             except KeyError as e:
                 logger.warning(f"A key error occurred during prompt formatting. This can happen if a prompt "
                                f"contains curly braces not intended for variables. Error: {e}")
@@ -226,15 +312,20 @@ class WorkflowVariableManager:
             # the gates on the first pass.
             if '{' in result:
                 try:
-                    variables = self.generate_variables(context, remove_all_system_override, prompt=result)
+                    variables = self.generate_variables(context, remove_all_system_override, prompt=result,
+                                                        **memory_args)
                     variables['messages'] = context.messages
-                    result = result.format(**variables)
+                    nested = result.format(**variables)
+                    if limited and _references_variable(result, limited):
+                        capped = True
+                    result = nested
                 except KeyError:
                     pass
-            return return_brackets_in_string(result)
+        restored = return_brackets_in_string(result)
+        return CappedText(restored) if capped else restored
 
     def generate_variables(self, context: ExecutionContext, remove_all_system_override=None,
-                           prompt: str = None) -> Dict[str, Any]:
+                           prompt: str = None, *, text_chunk: str | None = None) -> Dict[str, Any]:
         """
         Gathers all available dynamic variables into a single dictionary.
 
@@ -248,15 +339,40 @@ class WorkflowVariableManager:
             prompt (str, optional): The prompt string being resolved. When provided,
                 info-level logs for configurable variables are only emitted if the
                 prompt actually references the variable. Defaults to None.
+            text_chunk (str | None): Literal source for [TextChunk] in authored variables.
+                The default None leaves those markers unchanged.
 
         Returns:
             Dict[str, Any]: A dictionary of all resolved key-value variables.
+
+        Raises:
+            ValueError: Invalid serialization, limits or window settings when building
+                XML history, or a directory reference without a discussion ID.
         """
+        def authored_value(value: Any) -> Any:
+            """Expand [TextChunk] only in user and workflow configuration.
+
+            Args:
+                value (Any): Configured variable value.
+
+            Returns:
+                Any: Value with literal source braces protected for nested formatting.
+            """
+            if text_chunk is None:
+                return value
+            if isinstance(value, dict):
+                return {key: authored_value(item) for key, item in value.items()}
+            if isinstance(value, list):
+                return [authored_value(item) for item in value]
+            if isinstance(value, str) and '[TextChunk]' in value:
+                return value.replace('[TextChunk]', escape_brackets_in_string(text_chunk))
+            return value
+
         variables = {}
         now = datetime.now()
         discussion_directory_requested = (
-            prompt is None or _references_discussion_directory(
-                prompt, bool(context.config and context.config.get('jinja2', False))))
+            prompt is None or _references_variable(
+                prompt, {"Discussion_Directory"}, bool(context.config and context.config.get('jinja2', False))))
 
         # User-wide values have the lowest precedence so they cannot shadow built-ins.
         # Leave placeholders unescaped for the second resolution pass.
@@ -265,7 +381,7 @@ class WorkflowVariableManager:
             shared_variables = user_config.get('userWideWorkflowVariables') if isinstance(user_config, dict) else None
             if isinstance(shared_variables, dict):
                 for key, value in shared_variables.items():
-                    variables[str(key)] = value
+                    variables[str(key)] = authored_value(value)
         except Exception as e:
             logger.debug("Could not load 'userWideWorkflowVariables' from the user config: %s", e)
 
@@ -283,7 +399,7 @@ class WorkflowVariableManager:
         if context.workflow_config:
             for key, value in context.workflow_config.items():
                 if key != "nodes":
-                    variables[key] = value
+                    variables[key] = authored_value(value)
 
         # --- Context-specific variables ---
         if context.discussion_id:
@@ -316,7 +432,8 @@ class WorkflowVariableManager:
             separator = get_conversation_separation_delimiter()
 
         # --- Conversation history variables ---
-        if context.messages:
+        xml_history = bool(context.config and context.config.get('toolHistoryMode') == 'variables')
+        if context.messages or xml_history:
             # When includeToolCallsInConversation is enabled, inject text
             # representations of tool_calls into assistant message content so
             # downstream prompts can see what tools were invoked.
@@ -325,7 +442,7 @@ class WorkflowVariableManager:
                 include_tool_calls = context.config.get('includeToolCallsInConversation', False)
 
             display_messages = context.messages
-            if include_tool_calls:
+            if include_tool_calls and not xml_history:
                 assistant_with_tc = sum(
                     1 for m in context.messages
                     if m.get("role") == "assistant" and m.get("tool_calls")
@@ -363,6 +480,19 @@ class WorkflowVariableManager:
                     CONTEXT_WINDOW_BUDGET_HEADROOM_TOKENS)
                 if clamp_enabled else None)
 
+            if xml_history and (not prompt or 'chat_user_prompt_conversation' in prompt or 'tool_call_results' in prompt):
+                settings = context.config
+                templates = (prompt, settings.get('prompt'), settings.get('systemPrompt'))
+                if prompt and not any(_references_tool_results(template, variables, settings.get('jinja2', False))
+                                      for template in templates):
+                    settings = dict(settings, maxEstimatedToolHistoryTokens=0)
+                history = history_variables(
+                    context.messages or [], settings,
+                    include_sysmes=context.llm_handler.takes_message_collection and not remove_all_system_override,
+                    multiplier=variable_token_multiplier, window_budget=variable_window_budget)
+                # The second format pass must never evaluate fields in names, arguments or results.
+                variables.update({key: escape_brackets_in_string(value) for key, value in history.items()})
+
             # The last-N-turn variables (chat_/templated_user_prompt_last_*) each
             # re-load the prompt-template JSON from disk, and format_system_prompts
             # deep-copies the non-system conversation twice. Both were built on every
@@ -390,6 +520,8 @@ class WorkflowVariableManager:
                     llm_handler=context.llm_handler,
                     chat_prompt_template_name=get_chat_template_name()
                 ))
+                if xml_history:
+                    variables['chat_system_prompt'] = escape_brackets_in_string(variables['chat_system_prompt'])
 
             # --- Configurable conversation-slice variables ---
             # These are only computed when the prompt actually references them
@@ -408,7 +540,7 @@ class WorkflowVariableManager:
                 # to it (dropping oldest whole messages) so this count variable cannot
                 # overflow the node's endpoint. Selecting last N from the bounded list is
                 # equivalent to selecting last N then trimming (both keep a newest
-                # suffix). None budget (clamp off / conservative) => exactly N, unchanged.
+                # suffix). A disabled clamp or unknown window leaves N unchanged.
                 n_messages_source = messages_copy
                 if variable_window_budget is not None:
                     n_messages_source = extract_last_turns_by_estimated_token_limit(
@@ -576,7 +708,7 @@ class WorkflowVariableManager:
                 by dropping oldest whole messages, so even the last-twenty slice cannot
                 overflow the node's endpoint window. Selecting last N from the bounded
                 list is equivalent to selecting last N then trimming (both keep a newest
-                suffix). ``None`` (clamp off / conservative) leaves every slice at
+                suffix). ``None`` (clamp off or window unknown) leaves every slice at
                 exactly the last N messages, unchanged. Defaults to ``None``.
 
         Returns:

@@ -1,4 +1,5 @@
 # Middleware/workflows/processors/workflows_processor.py
+"""Run workflow nodes and pass their outputs to later nodes and callers."""
 
 import json
 import logging
@@ -9,16 +10,20 @@ from typing import Dict, List, Generator, Any, Optional, TYPE_CHECKING
 from Middleware.common import instance_global_variables
 from Middleware.common.constants import VALID_NODE_TYPES
 from Middleware.exceptions.early_termination_exception import EarlyTerminationException
+from Middleware.llmapis.llm_api import LlmApiService
+from Middleware.models.generated_text import CappedText, FilteredText
 from Middleware.models.llm_handler import LlmHandler
 from Middleware.services.cancellation_service import cancellation_service
 from Middleware.services.llm_service import LlmHandlerService
 from Middleware.services.locking_service import LockingService
 from Middleware.services.timestamp_service import TimestampService
-from Middleware.utilities.config_utils import get_chat_template_name, get_endpoint_config
+from Middleware.utilities.config_utils import get_chat_template_name, get_endpoint_config, get_user_config
 from Middleware.utilities.encryption_utils import get_encryption_key_if_available, get_api_key_hash_if_available
 from Middleware.utilities.sensitive_logging_utils import sensitive_log, log_prompt_content
-from Middleware.utilities.streaming_utils import post_process_llm_output
-from Middleware.workflows.models.execution_context import ExecutionContext, NodeExecutionInfo
+from Middleware.utilities.streaming_utils import post_process_llm_output, stream_static_content
+from Middleware.utilities.structured_output_utils import get_forced_tool_name
+from Middleware.workflows.handlers.impl.extension_node_helpers import WorkflowErrorText
+from Middleware.workflows.models.execution_context import ExecutionContext, NodeExecutionInfo, active_chunk
 from Middleware.workflows.streaming.response_handler import StreamingResponseHandler
 
 # Avoids circular import for type hinting
@@ -28,6 +33,22 @@ if TYPE_CHECKING:
 from Middleware.utilities.sensitive_logging_utils import get_sensitive_logger
 
 logger = get_sensitive_logger(__name__)
+
+
+def _preserve_output_status(original: str, formatted: str) -> str:
+    """Keep the terminal status visible to the calling workflow.
+
+    Args:
+        original (str): Text before formatting.
+        formatted (str): Cleaned or reconstructed text.
+
+    Returns:
+        str: Formatted text with the original limit marker, or unchanged filtered
+            silence or internal error text.
+    """
+    if isinstance(original, (FilteredText, WorkflowErrorText)):
+        return original
+    return CappedText(formatted) if isinstance(original, CappedText) else formatted
 
 
 class WorkflowProcessor:
@@ -219,9 +240,9 @@ class WorkflowProcessor:
             if workflow_name:
                 return f"{base_name} -> {workflow_name}"
         elif node_type == "ConditionalCustomWorkflow":
-            conditional_workflows = config.get("conditionalWorkflows", {})
-            if conditional_workflows:
-                workflow_names = list(conditional_workflows.values())
+            conditional_workflows = config.get("conditionalWorkflows") or {}
+            workflow_names = [name for name in conditional_workflows.values() if isinstance(name, str) and name.strip()]
+            if workflow_names:
                 if len(workflow_names) <= 3:
                     return f"{base_name} -> [{', '.join(workflow_names)}]"
                 else:
@@ -301,11 +322,18 @@ class WorkflowProcessor:
             logger.info(str(info))
         logger.info(f"=== End of Summary: {self.workflow_config_name} ===")
 
-    def execute(self) -> Generator[Any, None, None]:
-        """
-        Executes the main workflow logic by processing nodes sequentially.
+    def execute(self) -> Generator[Any, None, Optional[WorkflowErrorText]]:
+        """Process workflow nodes sequentially.
+
+        Yields:
+            Any: Buffered result or formatted client frames from the responder.
+
+        Returns:
+            Optional[WorkflowErrorText]: A streamed responder's internal failure
+                result for a parent workflow, or None.
         """
         returned_to_user = False
+        internal_error = None
         agent_outputs = {}
         start_time = time.perf_counter()
         node_execution_infos: List[NodeExecutionInfo] = []
@@ -337,6 +365,17 @@ class WorkflowProcessor:
                 # Start timing for this node
                 node_start_time = time.perf_counter()
                 node_type = config.get("type", "Standard")
+                progress = active_chunk.get()
+                if progress is not None:
+                    if progress.pending:
+                        return
+                    # Nested workflows share this scope, including custom memory extraction.
+                    if node_type in {
+                        "SaveCustomFile", "PythonModule", "CurlCommand", "MCPToolCall",
+                        "WebFetch", "WebPageFetch", "ImageProcessor", "WorkflowLock",
+                        "WriteCurrentSummaryToFileAndReturnIt",
+                    } or config.get("addDiscussionIdTimestampsForLLM"):
+                        progress.retry_safe = False
                 node_name = self._get_node_name(config)
                 endpoint_name, endpoint_url = self._get_endpoint_details(config)
 
@@ -385,6 +424,17 @@ class WorkflowProcessor:
                         is_responding_node=True
                     )
 
+                    # A buffered child returns its result to its parent. Only the
+                    # outer responder separates the reply from later nodes' input.
+                    internal_error = result_gen if isinstance(result_gen, WorkflowErrorText) else None
+                    if internal_error is not None and not self.non_responder_flag:
+                        generation_prompt = None
+                        result_gen = stream_static_content("") if self.stream else ""
+
+                    # A client-selected function name is case-sensitive.
+                    if config.get("lowercaseToolCallFunctionNames") and get_forced_tool_name(self.tool_choice):
+                        config = {**config, "lowercaseToolCallFunctionNames": False}
+
                     # Track whether we've already captured timing for this node
                     timing_already_captured = False
 
@@ -400,7 +450,14 @@ class WorkflowProcessor:
                             output_format = instance_global_variables.get_api_type()
                             full_response_list = []
                             sub_workflow_start = time.perf_counter()
-                            for chunk in result_gen:
+                            while True:
+                                try:
+                                    chunk = next(result_gen)
+                                except StopIteration as completed:
+                                    # Internal failures cannot be reconstructed from client frames.
+                                    if isinstance(completed.value, WorkflowErrorText):
+                                        internal_error = completed.value
+                                    break
                                 yield chunk
                                 if isinstance(chunk, str):
                                     content = self._extract_stream_chunk_token(chunk, output_format)
@@ -428,7 +485,8 @@ class WorkflowProcessor:
                     else:
                         result = result_gen
                         if not self.stream and isinstance(result, str) and generation_prompt:
-                            result = self._reconstruct_non_streaming(result, generation_prompt)
+                            reconstructed = self._reconstruct_non_streaming(result, generation_prompt)
+                            result = _preserve_output_status(result, reconstructed)
                         if isinstance(result, dict) and result.get('tool_calls') and config.get("lowercaseToolCallFunctionNames", False):
                             for tc in result['tool_calls']:
                                 func = tc.get("function")
@@ -447,7 +505,7 @@ class WorkflowProcessor:
                             logger.debug(
                                 "Skipping immediate timestamp commit. Relying on fallback mechanism on next turn (GroupChatLogic disabled).")
 
-                    agent_outputs[f'agent{idx + 1}Output'] = result
+                    agent_outputs[f'agent{idx + 1}Output'] = internal_error if internal_error is not None else result
 
                     # Record node execution info for responding node
                     # Only capture end time if not already captured (e.g., for streaming sub-workflows)
@@ -518,6 +576,7 @@ class WorkflowProcessor:
             logger.info(
                 f"Unlocking locks for InstanceID: '{instance_global_variables.INSTANCE_ID}' and workflow ID: '{self.workflow_id}'")
             self.locking_service.delete_node_locks(instance_global_variables.INSTANCE_ID, self.workflow_id)
+        return internal_error if self.stream else None
 
     # All node config fields that must be integers when consumed downstream.
     # Maps field name -> default value (None means no default; leave absent).
@@ -643,6 +702,18 @@ class WorkflowProcessor:
                 max_response_tokens,
                 addGenerationPrompt=add_generation_prompt
             )
+            if isinstance(getattr(self.llm_handler, "llm", None), LlmApiService):
+                self.llm_handler.llm.response_config = endpoint_config
+                if config.get("allowTools") and self.tool_choice:
+                    user = get_user_config()
+                    self.llm_handler.llm.response_config = dict(
+                        endpoint_config,
+                        removeCustomTextFromResponseStart=config.get("removeCustomTextFromResponseStart", False),
+                        responseStartTextToRemove=config.get("responseStartTextToRemove", []),
+                        addDiscussionIdTimestampsForLLM=config.get("addDiscussionIdTimestampsForLLM", False),
+                        remove_assistant=user.get("chatCompleteAddUserAssistant") and
+                                         user.get("chatCompletionAddMissingAssistantGenerator"),
+                    )
         else:
             self.llm_handler = LlmHandler(None, get_chat_template_name(), 0, 0, True)
 
@@ -692,7 +763,8 @@ class WorkflowProcessor:
         result = handler.handle(context)
 
         if not is_streaming_for_node and isinstance(result, str) and endpoint_config:
-            result = post_process_llm_output(result, endpoint_config, config)
+            cleaned = post_process_llm_output(result, endpoint_config, config)
+            result = _preserve_output_status(result, cleaned)
         elif not is_streaming_for_node and isinstance(result, dict) and endpoint_config \
                 and isinstance(result.get('content'), str) and result['content']:
             # Tool-call responses arrive as a dict; their text content still needs
@@ -700,6 +772,8 @@ class WorkflowProcessor:
             # string response, with the tool_calls left untouched. The streaming
             # path already behaves this way (text chunks run through the remover
             # while tool-call chunks bypass it).
-            result = {**result, 'content': post_process_llm_output(result['content'], endpoint_config, config)}
+            content = result['content']
+            cleaned = post_process_llm_output(content, endpoint_config, config)
+            result = {**result, 'content': _preserve_output_status(content, cleaned)}
 
         return result

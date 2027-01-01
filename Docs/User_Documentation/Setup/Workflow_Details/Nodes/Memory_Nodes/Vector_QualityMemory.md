@@ -11,9 +11,8 @@ function is to analyze the conversation history for new messages and, if certain
 new memories to persistent storage. It intelligently switches between creating classic file-based memories (`.json`)
 and modern, searchable vector memories (`.db`) based on the discussion's configuration.
 
-Crucially, this node **produces no direct output** for subsequent nodes (its `{agent#Output}` will be empty). Its job is
-to perform a "write" operation in the background. It is almost always placed at the end of a workflow to prevent memory
-generation from delaying the AI's response to the user.
+With a discussion ID, this node saves memories without returning the facts as node output. Put it before a search
+to include newly saved facts in the current reply, or after the responder to defer the work.
 
 -----
 
@@ -23,8 +22,8 @@ The node's logic is a multi-step process orchestrated by an internal tool:
 
 1. **Mode Detection**: The node first checks if a `discussionId` is present in the context.
     * **Stateful (Default)**: If a `discussionId` is present, it proceeds with the full memory creation flow.
-    * **Stateless (Fallback)**: If no `discussionId` exists, it acts as a simple retriever, parsing a few recent turns
-      from the current chat history and outputting them as a string.
+    * **Stateless (Fallback)**: Without a discussion ID, the node runs `recentMemoryToolWorkflow` if configured.
+      Otherwise, it skips generation.
 2. **Configuration Check**: In stateful mode, it reads the discussion-specific settings file to determine the master
    memory strategy (vector vs. file-based).
 3. **History Analysis**: It compares the current conversation history against a "last processed" marker to identify new,
@@ -43,19 +42,27 @@ The node's logic is a multi-step process orchestrated by an internal tool:
    settings, the newly stored memories are embedded and saved for semantic search, along with a small backfill
    batch of older un-embedded memories (`embeddingBackfillBatchSize`, default 20). Best-effort: a failed or
    unreachable embeddings endpoint is logged and skipped, and the memories remain fully searchable by keyword.
-8. **State Document Update (Optional, vector path only)**: If `useStateDocument` is enabled in the discussion
-   settings, the newly stored facts are then merged into the discussion's state document (`state_document.md`) by
-   running the workflow named in `stateDocumentWorkflowName`. This step is best-effort: a failed merge is logged and
-   skipped, and never affects the memories that were just stored. See "The State Document" in
-   `Workflow_Nodes_Memories.md` for details.
+8. **Experimental State Document Update (Optional, vector path only)**: If `useStateDocument` is enabled in the discussion
+   settings, `stateDocumentWorkflowName` selects the workflow that updates `state_document.md`. It receives
+   up to 32 summaries from missed updates before the new facts. If the merge fails, the saved facts
+   remain searchable. The merge can overwrite hand edits.
+   Keep a separate copy before enabling [automatic replacement](../../Workflow_Nodes_Memories.md#the-state-document).
 
 -----
 
-### Data Flow
+### Vector Extraction Results
 
-* **Direct Output (`{agent#Output}`)**: This node is designed as a background task. In its primary, stateful mode, it *
-  *does not return a value**. Its `{agent#Output}` will be `None`. Its sole purpose is the side effect of writing to
-  memory files.
+Have the extractor return a JSON object or an array of objects. Each fact needs a `title`, a nonblank
+`summary`, and lists of `entities` and `key_phrases`. When there are no facts, return just `[]` without
+commentary. A single JSON code block containing only `[]` also works. This lets the next chunk
+proceed without saving a bookmark for the empty result.
+The node may review that chunk again until a later chunk stores facts and advances the bookmark.
+New automatic records keep those four fields and, when `vectorMemoryIndexTopics` is enabled,
+the optional `topics` list. Extra fields and nested objects are discarded. Use strings for search terms.
+
+The chunk stays pending if output is blank, unparseable, cut short or recognized as a copy of the source.
+The same applies to a nonempty batch with no facts saved. Processing stops there for this pass so a
+later chunk cannot advance past it.
 
 -----
 
@@ -72,9 +79,8 @@ controlled externally in a discussion-specific settings file, not within the wor
 
 ### Workflow Strategy and Annotated Example
 
-The `QualityMemory` node should be placed at the **end** of your primary response workflow. This ensures that the
-potentially slow process of memory generation happens *after* the user has already received a fast reply. It's often
-paired with a `WorkflowLock` to prevent race conditions.
+This example uses `Responder-Endpoint` from `_example_users` and puts `QualityMemory` after the responder.
+The reply uses previously stored facts. Configure the endpoint and vector memory settings first.
 
 Annotated JSON example. Remove comments before saving it as a configuration file.
 
@@ -89,8 +95,10 @@ Annotated JSON example. Remove comments before saving it as a configuration file
     {
       "title": "Step 2: Respond to the user using the facts",
       "type": "Standard",
+      "endpointName": "Responder-Endpoint",
+      "preset": "Responder-Endpoint",
       "returnToUser": true,
-      "prompt": "Relevant Information: {agent1Output}\n\nBased on this, respond to the user's last message."
+      "prompt": "Relevant Information: {agent1Output}\n\nRespond to this request: {chat_user_prompt_last_one}"
     },
     {
       "title": "Step 3: Lock the workflow to allow background processing",

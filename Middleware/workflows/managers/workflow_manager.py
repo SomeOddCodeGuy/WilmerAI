@@ -1,4 +1,5 @@
-# /Middleware/workflows/managers/workflow_manager.py
+# Middleware/workflows/managers/workflow_manager.py
+"""Prepare workflow definitions, node handlers and request state for execution."""
 
 import json
 import logging
@@ -274,28 +275,48 @@ class WorkflowManager:
         Args:
             messages (List[Dict[str, str]]): The conversation history.
             request_id (str): A unique identifier for the request.
-            discussionId (Optional[str]): The identifier for the conversation thread. Defaults to None.
+            discussionId (Optional[str]): Thread identifier. None uses the message tag.
+                Blank identifiers select stateless processing.
             stream (bool): If True, the response is returned as a stream. Defaults to False.
             nonResponder (Optional[bool]): If True, the workflow runs without generating a final response. Defaults to None.
             first_node_system_prompt_override (Optional[str]): A string to override the system prompt of the first node. Defaults to None.
             first_node_prompt_override (Optional[str]): A string to override the main prompt of the first node. Defaults to None.
             scoped_inputs (Optional[List[str]]): A list of inputs passed from a parent workflow. Defaults to None.
+            api_key (Optional[str]): Request API key for the workflow's encryption context. Defaults to None.
             tools (Optional[list]): Tool definitions from the incoming request.
             tool_choice: Tool selection policy from the incoming request.
 
         Returns:
-            Union[Generator[str, None, None], str, None]: A generator for streaming responses, a string for non-streaming responses, or None on error/no output.
+            Union[Generator[str, None, None], str, None]: A response generator, a buffered result or None for no output.
+
+        Raises:
+            ValueError: The selected workflow has no nonblank name.
         """
+        if not isinstance(self.workflowConfigName, str) or not self.workflowConfigName.strip():
+            raise ValueError("Set a nonblank workflow name in the active workflow configuration.")
+
         workflow_id = str(uuid.uuid4())
+        # Child workflows can supply raw tool turns without passing through a chat adapter.
+        # Normalize before discussion tag parsing, which also expects text.
+        for message in messages:
+            content = message.get("content")
+            if isinstance(content, list):
+                message["content"] = "\n".join(
+                    part["text"] for part in content
+                    if isinstance(part, dict) and isinstance(part.get("text"), str)
+                )
+            elif not isinstance(content, str):
+                message["content"] = ""
         discussion_id = discussionId if discussionId is not None else extract_discussion_id(messages)
+        if isinstance(discussion_id, str) and not discussion_id.strip():
+            discussion_id = None
         remove_discussion_id_tag(messages)
         # Drop messages whose content became empty after discussion ID tag removal.
         # This prevents constant-hash collisions in the memory system: an empty message
         # always hashes to the same SHA-256 value, which tricks find_last_matching_hash_message
         # into reporting zero new messages on every subsequent run.
-        # Tool-related messages are preserved even if their content is empty, because
-        # assistant messages with tool_calls and tool-role responses with tool_call_id
-        # carry structural data that the LLM needs to maintain the tool call chain.
+        # An empty tool result still represents a response. Some clients identify
+        # it only by name or omit the call ID entirely.
         # Image-only messages (empty content plus an ``images`` payload, as emitted by
         # Ollama generate and by OpenAI chat when addUserAssistant is off) are likewise
         # preserved so an ImageProcessor node still sees them.
@@ -304,6 +325,7 @@ class WorkflowManager:
             if m.get('content', '').strip()
             or m.get('tool_calls')
             or m.get('tool_call_id')
+            or m.get('role') == 'tool'
             or m.get('images')
         ]
 

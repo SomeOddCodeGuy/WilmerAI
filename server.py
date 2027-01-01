@@ -83,7 +83,7 @@ def initialize_app():
 
     logging.basicConfig(
         handlers=handlers,
-        level=logging.INFO,
+        level=logging.ERROR,
         format=log_format,
         datefmt="%Y-%m-%d %H:%M:%S",
     )

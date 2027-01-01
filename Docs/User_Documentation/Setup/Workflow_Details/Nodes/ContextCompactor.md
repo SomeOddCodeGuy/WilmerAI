@@ -33,11 +33,16 @@ downstream with a `TagTextExtractor` node.
 5. **LLM Summarization:** When compaction is triggered, up to three LLM calls are made:
    - **Call 1 (always):** Summarize the Old window messages, focused on the current topic as indicated by the Recent
      messages.
-   - **Call 2 (boundary shift only):** Generate a neutral summary of messages that shifted from Old to Oldest.
-   - **Call 3 (boundary shift only):** Incorporate the neutral summary into the existing rolling Oldest summary.
-6. **State Persistence:** The Old and Oldest summaries are saved to separate JSON files keyed by discussion ID.
+   - **Call 2 (new Oldest messages):** Generate a neutral summary of messages entering Oldest.
+   - **Call 3 (after Call 2):** Incorporate the neutral summary into the existing rolling Oldest summary.
+6. **State Persistence:** Oldest and Old are saved to separate JSON files keyed by discussion ID.
+   Wilmer saves the boundary in Old last. If a write fails, later compaction can retry the same messages.
+   Oldest records its own progress so a retry can reuse the saved summary.
 7. **Output Formatting:** The node returns the summaries wrapped in `<context_compactor_old>` and
-   `<context_compactor_oldest>` XML tags.
+   `<context_compactor_oldest>` XML tags. If the endpoint is unreachable, generation is incomplete or another
+   request in the same process is compacting this discussion, the node uses available saved summaries.
+   Edits between unchanged window boundaries can leave these
+   summaries out of date.
 
 -----
 
@@ -102,6 +107,9 @@ folder.
 
 #### **Full Syntax Example**
 
+These examples use endpoint names and inline presets from `Public/Configs/Endpoints/_example_users/`.
+Use names available in your selected endpoint folder and adjust the token budgets to fit your model.
+
 **Node configuration** (in the workflow JSON):
 
 ```json
@@ -116,7 +124,7 @@ folder.
 ```json
 {
   "endpointName": "Memory-Generation-Endpoint",
-  "preset": "Memory-Generation-Preset",
+  "preset": "Memory-Generation-Endpoint",
   "maxResponseSizeInTokens": 750,
   "recentContextTokens": 20000,
   "oldContextTokens": 20000,
@@ -167,8 +175,8 @@ into separate variables for use in downstream prompts.
     "type": "Standard",
     "systemPrompt": "You are a helpful assistant. Here is a summary of the older parts of this conversation:\n\n{agent3Output}\n\nHere is a more detailed summary of the middle portion of the conversation:\n\n{agent2Output}",
     "prompt": "{chat_user_prompt_last_one}",
-    "endpointName": "Main-Chat-Endpoint",
-    "preset": "Main-Chat-Preset",
+    "endpointName": "Responder-Endpoint",
+    "preset": "Responder-Endpoint",
     "maxResponseSizeInTokens": 2000,
     "forceGenerationPromptIfEndpointAllows": true
   }
@@ -213,8 +221,10 @@ being discussed.
   summaries exist (or an empty string if none exist).
 * **All Messages Fit in Recent:** If all messages fit within the `recentContextTokens` budget, the Old window is empty
   and no compaction occurs. Cached summaries are returned if they exist.
-* **First Run:** On the first run with enough messages, the node always compacts. Only Call 1 (Old section) runs because
-  there is no boundary shift yet.
+* **First Run:** If there is an Old window, the node summarizes it. If there are earlier messages,
+  the node also creates the Oldest summary.
+* **Unusable summary:** If a required summary is blank, repeats a detected conversation block or hits an output limit,
+  the node returns the existing summaries, or an empty string if none exist. The next eligible turn can try again.
 * **Boundary Shift:** When the conversation grows long enough that messages move from Old into Oldest territory, all
   three LLM calls run: Old section re-summarization, neutral summary of shifted messages, and Oldest update.
 * **No Boundary Shift:** When the Old window content has changed (new messages entered the window from the Recent side)

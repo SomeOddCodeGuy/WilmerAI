@@ -30,6 +30,46 @@ These variables allow you to pass data between nodes and between parent and chil
 
 #### **Conversation History Variables**
 
+##### Serialized conversation
+
+In variables mode, `WorkflowVariableManager.generate_variables` calls
+`Middleware/services/prompt_history_service.py` to build `chat_user_prompt_conversation` and
+`tool_call_results` together. The [authoring example](../../User_Documentation/Setup/Workflow_Details/Workflow_Variables.md#conversation-xml-and-tool-results)
+shows both variables. Reference `tool_call_results` in the prompt or system prompt to include
+records. Format templates can also introduce that field through a nested variable. A plain
+mention of the name does not select records. Use literal JSON integers for `maxMessagesInConversation`,
+`toolHistoryWindow.count` and `maxEstimatedToolHistoryTokens` settings.
+
+The projection reads the normalized messages. Leading system text is handled separately.
+Inserted captions consume no extra source positions or user turns. Dialogue captions follow their
+source, while a tool image description travels with the corresponding output in `tool_call_results`
+and counts against its budget. The renderer skips empty assistant turns without calls or images. A trailing
+assistant speaker cue follows the next-speaker hint. The hint uses the last named assistant
+before trimming, falling back to `Assistant`. The serializer escapes message data and protects
+literal braces during template substitution. The surrounding prompt remains authored text.
+
+Tool results match by call ID within a user turn, or by an unambiguous reported name in the
+preceding call group when no ID is supplied. Hiding a system turn does not restore that
+adjacency. Trimming a call does not resolve a duplicate ID. A matched ID can still have a
+different `reported_tool`. Inspect unmatched, missing, error and `mixed_tool_names` markers.
+The history window counts original user turns. It defaults to one. The shared General and Task
+routes request two. The default tool limit is 16,000 estimated tokens. The project manager and
+tabletop examples set their own limit of 8,000. Wilmer keeps whole records, prioritizing recent
+calls. Result identifiers are local to the rendered prompt.
+
+The renderer reserves the latest user request and counts XML overhead against the conversation
+estimate. With a known endpoint allowance, the minimum can yield and the two sections share
+that allowance. This estimate does not measure the entire prepared request. Authored text,
+tool definitions and images can still push the request over the endpoint limit.
+`lastMessagesToSendInsteadOfPrompt` can bound the image lookback independently of XML dialogue.
+
+The [shared workflow budgets](../../User_Documentation/Setup/Workflow_Details/Workflow_Variables.md#shared-workflow-budgets)
+come from the parent route's scoped inputs and the receiving node's tool limit. For manual reasoning,
+include the reasoner's full output allowance in the responder's input estimate. The shared V2 routes
+reuse the corresponding manual reasoning endpoint collections.
+
+##### Plain and templated history
+
 Multiple formats of the conversation history are provided.
 
 - `{chat_user_prompt_last_<N>}`: The last N turns of the conversation, formatted as a raw string. Supported values for N
@@ -69,7 +109,7 @@ Multiple formats of the conversation history are provided.
 
 **Conversation Variable Formatting Options:**
 
-The `chat_user_prompt_*` variables (all raw/non-templated conversation variables) support two formatting controls that
+The plain `chat_user_prompt_*` variables support two formatting controls that
 alter how messages are joined into a string:
 
 - **Node-level `addUserAssistantTags`** (boolean, default `false`): When `true`, each message is prefixed with its role
@@ -140,14 +180,14 @@ they can be used in any prompt.
 
 A variety of pre-formatted date and time strings are available.
 
-- `{todays_date_pretty}`: Example: `August 17, 2025`
-- `{todays_date_iso}`: Example: `2025-08-17`
-- `{YYYY_MM_DD}`: Example: `2025_08_17` (underscore-separated format, useful for filenames)
+- `{todays_date_pretty}`: Example: `January 01, 2026`
+- `{todays_date_iso}`: Example: `2026-01-01`
+- `{YYYY_MM_DD}`: Example: `2026_01_01` (underscore-separated format, useful for filenames)
 - `{current_time_12h}`: Example: `7:09 PM`
 - `{current_time_24h}`: Example: `19:09`
-- `{current_month_full}`: Example: `August`
-- `{current_day_of_week}`: Example: `Sunday`
-- `{current_day_of_month}`: Example: `17`
+- `{current_month_full}`: Example: `January`
+- `{current_day_of_week}`: Example: `Thursday`
+- `{current_day_of_month}`: Example: `01`
 
 #### **Contextual Variables**
 
@@ -173,7 +213,8 @@ from only `{Discussion_Id}` can therefore bypass the isolation used by built-in 
 - See `specialized_node_handler.py` (`handle_get_custom_file` and `handle_save_custom_file` methods) for the
   implementation.
 
-**Example Usage:**
+**Experimental file write.** Repeated runs on the same day overwrite the plaintext file below. Use a
+disposable target or make an independent backup.
 
 ```json
 {
@@ -185,8 +226,8 @@ from only `{Discussion_Id}` can therefore bypass the isolation used by built-in 
 
 With no Bearer key, the canonical layout is
 `<discussion-root>/<Discussion_Id>/`. With a Bearer key, it is
-`<discussion-root>/<api-key-hash>/<Discussion_Id>/`. The raw API key and its hash are intentionally not exposed as
-workflow variables.
+`<discussion-root>/<api-key-hash>/<Discussion_Id>/`. The path exposes the hash component.
+Neither the raw key nor the hash has a separate workflow variable.
 
 -----
 

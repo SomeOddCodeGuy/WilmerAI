@@ -51,7 +51,7 @@ To use this node, you must configure it in your workflow's JSON file. Below is a
     * **Value**: An absolute path on the machine where the WilmerAI server is running, for example,
       `"D:/WilmerAI/MyScripts/MyTestModule.py"`, or a relative path. A relative path is resolved against the
       current working directory first and, when not found there, against the WilmerAI install root, so a
-      repo-relative path like `"Public/workflow_python_scripts/_isevendays_mcp_scripts/ensure_system_prompt.py"` works no matter which directory
+      repo-relative path like `"Docs/Custom_Python_Node_Example_Script/MyTestModule.py"` works no matter which directory
       Wilmer was launched from. The path supports workflow variable substitution just like `args`, so a
       user-wide variable can hold the scripts directory: `"module_path": "{python_scripts_dir}/my_module.py"`
       with `"python_scripts_dir"` defined in the user's `userWideWorkflowVariables`.
@@ -103,7 +103,7 @@ def Invoke(*args, **kwargs):
     This function processes data passed from a WilmerAI workflow.
     
     *args will be a tuple: 
-      ('A static string argument', 'LLM response text', '2025-09-01')
+      ('A static string argument', 'LLM response text', '2026-01-01')
     
     **kwargs will be a dictionary:
       {'api_key': 'your-secret-key', 'user_id': 'SomeUserName'}

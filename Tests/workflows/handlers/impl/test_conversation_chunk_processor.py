@@ -376,3 +376,21 @@ def test_return_file_missing_returns_empty_string(handler, tmp_path):
     config = _base_config(tmp_path, returnFile=os.path.join(str(tmp_path), "record.md"))
     result = handler.handle_conversation_chunk_processor(_ctx(config, _msgs(3)))
     assert result == ""
+
+
+def test_child_retains_repeated_result_bookmark_without_sharing_edits(handler, tmp_path):
+    """A child can resume the parent's tool history and edit its own message copy."""
+    from Middleware.api.workflow_gateway import collapse_duplicate_tool_calls
+
+    messages = collapse_duplicate_tool_calls([
+        {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "status", "arguments": "{}"}}]},
+        {"role": "tool", "content": "pending"},
+    ] * 3)
+    ctx = _ctx(_base_config(tmp_path, chunkSize=2), messages)
+    handler.handle_conversation_chunk_processor(ctx)
+    child = handler.workflow_manager.run_custom_workflow.call_args.kwargs["messages"]
+    assert hash_single_message(child[-1]) == hash_single_message(messages[-1])
+    child[-1]["content"] = "edited"
+    assert messages[-1]["content"].startswith("pending")
+    handler.handle_conversation_chunk_processor(ctx)
+    handler.workflow_manager.run_custom_workflow.assert_called_once()

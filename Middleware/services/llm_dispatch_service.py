@@ -1,8 +1,12 @@
-# /Middleware/services/llm_dispatch_service.py
+# Middleware/services/llm_dispatch_service.py
+"""Prepare node inputs and dispatch them to the selected language model."""
 
 import json
 from typing import Any, List, Optional, Tuple
 
+from Middleware.exceptions.invalid_llm_response_error import InvalidLlmResponseError
+from Middleware.models.generated_text import CappedText, provider_text
+from Middleware.utilities.recovery_utils import report_degradation
 from Middleware.utilities.prompt_extraction_utils import (
     extract_last_n_turns,
     extract_last_turns_by_estimated_token_limit,
@@ -21,11 +25,13 @@ from Middleware.utilities.config_utils import (
     ESTIMATION_LEVEL_KEY,
     DEFAULT_ESTIMATION_LEVEL,
 )
+from Middleware.utilities.streaming_utils import remove_thinking_from_text, visible_response_start
 from Middleware.utilities.structured_output_utils import (
     build_tool_calls_result,
     build_tool_enforcement_schema,
     build_tools_description_text,
     get_structured_output_config,
+    is_allowed_tool_name,
     load_structured_output_schema,
     parse_constrained_tool_response,
 )
@@ -550,8 +556,10 @@ class LLMDispatchService:
         into Wilmer's internal tool-call dict. Because some backends accept a
         constraint field without enforcing it (llama.cpp fails open on bad
         grammars; some servers silently ignore the field), the parse result is
-        never assumed: one redraw is attempted on a failed parse, after which
-        the raw text is returned as-is with an error logged.
+        checked before releasing any proposal. On a failed parse try one redraw.
+        If that fails without usable prose, keep first-attempt prose that survives
+        configured thinking and prefix removal. An explicit output limit on either attempt
+        returns the available capped text directly.
 
         Streaming calls are buffered: the client declared this round machine-
         consumed by pinning tool_choice, and the constrained output is a single
@@ -559,68 +567,100 @@ class LLMDispatchService:
         streaming chunks.
 
         Args:
-            llm_handler: The node's LLM handler.
+            llm_handler (LlmHandler): The node's LLM handler.
             call_kwargs (dict): Keyword arguments for get_response_from_llm,
                 without the schema.
             tools (list): The request's tool definitions (for parse validation).
-            tool_choice: The request's tool_choice value.
+            tool_choice (Any): Required policy or a pinned function.
             schema (dict): The enforcement schema to attach.
             request_id (Optional[str]): Request ID, checked before a redraw.
 
         Returns:
-            Any: A tool-call dict, a synthetic streaming generator, or the raw
-            response when both attempts fail to parse.
+            Any: A tool-call dict, streaming generator or available response text.
+            Cancellation returns an empty stream or empty text. If no prose is
+            available a transport failure propagates to the caller.
         """
         from Middleware.services.cancellation_service import cancellation_service
 
         def call_once():
-            return llm_handler.llm.get_response_from_llm(
-                **call_kwargs, structured_output_schema=schema)
+            """Keep output limits visible until the tool proposal is checked.
 
-        def collect(result):
-            # Buffers a streaming generator into (text, was_stream); passthrough
-            # for strings. Dict results are native tool calls already.
+            Returns:
+                tuple: Provider result and whether it came from a stream.
+            """
+            result = llm_handler.llm.get_response_from_llm(
+                **call_kwargs, structured_output_schema=schema)
             if isinstance(result, (str, dict)) or result is None:
                 return result, False
             tokens = []
+            capped = False
             for chunk in result:
                 if isinstance(chunk, dict):
-                    tokens.append(chunk.get('token') or '')
-            return "".join(tokens), True
+                    tokens.append(provider_text(chunk.get('token')))
+                    if chunk.get('finish_reason') in ('length', 'max_tokens'):
+                        capped = True
+            text = "".join(tokens)
+            return (CappedText(text) if capped else text), True
 
         def empty_stream():
-            # Streaming consumers type-gate on isinstance(x, Generator); a bare
-            # iter(()) would fail that check and leak into the SSE body.
+            """End a cancelled response with the generator type required by the stream handler."""
             yield from ()
 
-        result, was_stream = collect(call_once())
-        if isinstance(result, dict):
-            return result  # backend natively enforced and parsed; already correct
-        parsed = parse_constrained_tool_response(result, tools, tool_choice)
-        if parsed is None:
+        fallback = ""
+        was_stream = False
+        for attempt in range(2):
+            try:
+                result, was_stream = call_once()
+            except (OSError, InvalidLlmResponseError):
+                if not fallback:
+                    raise
+                # A failed redraw has no result of its own to indicate stream mode.
+                result = ""
             if request_id and cancellation_service.is_cancelled(request_id):
-                return result if not was_stream else empty_stream()
-            logger.warning("Constrained tool round returned unparseable output; redrawing once.")
-            result, was_stream = collect(call_once())
-            if isinstance(result, dict):
-                return result
-            parsed = parse_constrained_tool_response(result, tools, tool_choice)
+                return empty_stream() if was_stream else ""
 
-        if parsed is None:
-            if request_id and cancellation_service.is_cancelled(request_id):
-                # Cancellation landed during the redraw; not a backend fault.
-                return result if not was_stream else empty_stream()
-            logger.error(
-                "Constrained tool round failed to produce a valid tool call after a "
-                "redraw; the backend likely accepted the constraint field without "
-                "enforcing it. Returning the raw output.")
+            if isinstance(result, dict):
+                calls = result.get("tool_calls")
+                capped = result.get("finish_reason") in ("length", "max_tokens")
+                if not capped and isinstance(calls, list) and calls and all(
+                    isinstance(call, dict) and isinstance(call.get("function"), dict)
+                    and is_allowed_tool_name(call["function"].get("name"), tools, tool_choice)
+                    for call in calls
+                ):
+                    return result
+                result = provider_text(result.get("content"))
+                if capped:
+                    result = CappedText(result)
+            else:
+                capped = isinstance(result, CappedText)
+                parsed = None if capped else parse_constrained_tool_response(result, tools, tool_choice)
+                if parsed is not None:
+                    break
+            if not capped:
+                # Classify the visible text. The responder still cleans the original once.
+                settings = getattr(llm_handler.llm, "response_config", {})
+                settings = settings if isinstance(settings, dict) else {}
+                text = visible_response_start(remove_thinking_from_text(provider_text(result), settings), settings)
+                is_prose = text and not text.startswith(("{", "[", '"', "```", "<"))
+                if attempt == 0:
+                    fallback = result if is_prose else ""
+                    continue
+                if fallback and not is_prose:
+                    result = fallback
+                report_degradation("Tool constraint", "The redraw did not produce a valid tool call. "
+                                   "Returning available text only. Check the endpoint schema settings.")
             if not was_stream:
                 return result
             raw_text = result
 
             def raw_stream():
+                """Emit the available text without any calls.
+
+                Yields:
+                    dict: A text token and a terminal length or stop event.
+                """
                 yield {'token': raw_text, 'finish_reason': None}
-                yield {'token': '', 'finish_reason': 'stop'}
+                yield {'token': '', 'finish_reason': 'length' if capped else 'stop'}
             return raw_stream()
 
         converted = build_tool_calls_result(parsed)
@@ -630,6 +670,11 @@ class LLMDispatchService:
         tool_calls = [dict(call, index=i) for i, call in enumerate(converted['tool_calls'])]
 
         def tool_call_stream():
+            """Emit the checked proposal.
+
+            Yields:
+                dict: Indexed tool calls and a terminal tool_calls event.
+            """
             yield {'token': '', 'tool_calls': tool_calls, 'finish_reason': None}
             yield {'token': '', 'finish_reason': 'tool_calls'}
         return tool_call_stream()
@@ -745,6 +790,7 @@ class LLMDispatchService:
             if isinstance(exchange_endpoint_file, dict) else True)
         native_tool_exchange = []
         if config.get("appendNativeToolExchange", False) \
+                and config.get("toolHistoryMode") != "variables" \
                 and config.get("prompt", "") \
                 and llm_handler.takes_message_collection \
                 and backend_supports_tool_turns:

@@ -2,13 +2,13 @@
   "ThinkingModel": "General-Endpoint",
   "ThinkingPreset": "General-Endpoint",
   "ThinkingResponseTokenSize": 8096,
-  "MinMessagesToSendThinkingLLM": 10,
-  "MaxTokensToSendThinkingLLM": 15000,
+  "MinMessagesToSendThinkingLLM": 0,
+  "MaxTokensToSendThinkingLLM": 20000,
   "RespondingModel": "General-Endpoint",
   "RespondingPreset": "General-Endpoint",
   "RespondingResponseTokenSize": 8000,
-  "MinMessagesToSendRespondingLLM": 10,
-  "MaxTokensToSendRespondingLLM": 15000,
+  "MinMessagesToSendRespondingLLM": 0,
+  "MaxTokensToSendRespondingLLM": 20000,
   "nodes": [
     {
       "displayOnlyComment": "Meant for your best general llm. This workflow has a manual chain of thought step for models that lack reasoning, or have broken reasoning",

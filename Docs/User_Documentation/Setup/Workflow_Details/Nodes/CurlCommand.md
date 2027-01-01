@@ -59,9 +59,9 @@ Use `CurlCommand` only when you specifically need the `curl` binary itself.
 
 * `"timeout"`: **(Integer, Optional, default `30`)**
 
-    * Maximum time in seconds curl is allowed to run. If exceeded, Wilmer stops curl and either raises
-      `subprocess.TimeoutExpired` (when `onError` is `"raise"`) or emits a timeout payload (when `onError` is `"return"`).
-      An interruption of the node also stops curl.
+    * After this many seconds, Wilmer tries to stop curl. It also tries to stop curl on interruption.
+      If the extra one-second wait for exit times out, check the console for an unconfirmed exit.
+      The original timeout still follows `onError`.
 
 * `"outputFormat"`: **(String, Optional, default `"stdout"`)**
 
@@ -83,6 +83,9 @@ Use `CurlCommand` only when you specifically need the `curl` binary itself.
               `"curl timed out after N seconds"` message for timeouts.
             * `"full"`: returns the JSON envelope; for timeouts, `returncode` is `null` and an additional `error`
               field describes the timeout.
+
+      A returned timeout is available to later nodes. As the responder, the node sends no reply
+      text for that timeout. Including the result in a prompt or reply can expose partial output.
 
 * `"proxy"`: **(String, Optional)**
 
@@ -178,12 +181,13 @@ will see one argument, not multiple.
   `*`) are treated as literal characters by curl; they do not invoke a shell.
 * **System binary.** The node calls whichever `curl` binary appears first on the Wilmer process's `PATH`. If you need
   a specific build, pre-pend its directory to `PATH` before starting Wilmer.
-* **Outbound calls.** The node only contacts the URLs you put in `args`. Wilmer adds nothing to the request.
+* **Outbound calls.** Check the expanded URLs, curl configuration and redirect options. They can affect which hosts receive requests.
 * **`shell=False` stops shell injection, not curl's own options.** Each `args` element is a real curl argument, and
   curl has features that touch the local filesystem:
     * `file://` URLs and `-d @file` / `--data-binary @file` make curl **read a local file** (and, with a data flag,
       send its contents to the remote server, an exfiltration path).
-    * `-o` / `--output` and `-O` make curl **write/overwrite a local file**.
+    * **Experimental file writes.** `-o` / `--output` and `-O` can overwrite local files. Choose a trusted
+      destination and back up existing data first.
     * `-K` / `--config` makes curl read further options from a file.
     * Any argument that starts with `-` is parsed as an **option**, including one produced by variable substitution.
       To pin a value to the URL slot regardless of its content, use `--` or `--url <value>`.

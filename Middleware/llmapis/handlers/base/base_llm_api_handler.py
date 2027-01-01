@@ -1,4 +1,5 @@
-# /Middleware/llmapis/handlers/base/base_llm_api_handler.py
+# Middleware/llmapis/handlers/base/base_llm_api_handler.py
+"""Prepare requests and process buffered and streaming language model replies."""
 
 import logging
 from abc import ABC, abstractmethod
@@ -13,11 +14,14 @@ except ImportError:
     EVENTLET_AVAILABLE = False
 
 
+from Middleware.exceptions.invalid_llm_response_error import InvalidLlmResponseError
+from Middleware.models.generated_text import FilteredText, provider_text
 from Middleware.llmapis.handlers.base.base_api_transport import BaseApiTransport, _AbortHandle
 from Middleware.llmapis.sampler_translation import normalize_gen_input
 from Middleware.services.cancellation_service import cancellation_service
 from Middleware.utilities.config_utils import get_config_property_if_exists
 from Middleware.utilities.sensitive_logging_utils import sensitive_log, log_prompt_content
+from Middleware.utilities.streaming_utils import StreamingThinkRemover, remove_thinking_from_text, visible_response_start
 from Middleware.utilities.structured_output_utils import get_structured_output_config
 
 from Middleware.utilities.sensitive_logging_utils import get_sensitive_logger
@@ -63,6 +67,7 @@ class LlmApiHandler(BaseApiTransport, ABC):
         self.model_name = model_name
         self.stream = stream
         self.endpoint_config = endpoint_config
+        self.response_config = endpoint_config
         self.api_type_config = api_type_config
         self.max_tokens = max_tokens
         self.truncate_property_name = get_config_property_if_exists("truncateLengthPropertyName", api_type_config)
@@ -178,9 +183,9 @@ class LlmApiHandler(BaseApiTransport, ABC):
             response_json (Dict): The JSON response body as a dictionary.
 
         Returns:
-            Union[str, Dict[str, Any]]: The extracted generated text as a string,
-            or a dictionary containing 'content', 'tool_calls', and 'finish_reason'
-            keys when the response includes tool calls.
+            Union[str, Dict[str, Any]]: Text, possibly empty, or a dictionary with
+            content, tool_calls and finish_reason for an uncapped proposal. A reported
+            output limit returns CappedText without calls even if text is unavailable.
         """
         raise NotImplementedError
 
@@ -228,8 +233,10 @@ class LlmApiHandler(BaseApiTransport, ABC):
                 to payload preparation for endpoints supporting structured output.
 
         Yields:
-            Dict[str, Any]: Standardized token dictionaries with 'token' and
-                'finish_reason' keys, as returned by `_process_stream_data`.
+            Dict[str, Any]: Token and finish_reason events with optional tool_calls.
+                Cancellation ends the stream. With tool_choice "none" proposals are
+                omitted. A call without visible text ends with content_filter and a FilteredText
+                token unless the provider signalled an output limit.
 
         Raises:
             requests.exceptions.RequestException: If a non-cancellation network error
@@ -276,6 +283,12 @@ class LlmApiHandler(BaseApiTransport, ABC):
 
                 current_event = None
 
+                filtered_call = False
+                has_text = False
+                visibility = StreamingThinkRemover(self.response_config) if tool_choice == "none" else None
+                visible = ""
+                reason = None
+                pending = []
                 line_count = 0
                 for line in response.iter_lines(decode_unicode=True):
                     # Check for cancellation before processing each line
@@ -312,6 +325,30 @@ class LlmApiHandler(BaseApiTransport, ABC):
 
                     processed_data = self._process_stream_data(data_str)
                     if processed_data:
+                        if tool_choice == "none":
+                            if processed_data.pop("tool_calls", None):
+                                filtered_call = True
+                            token = provider_text(processed_data.get("token"))
+                            reason = processed_data.get("finish_reason")
+                            if not has_text:
+                                visible += visibility.process_delta(token)
+                                if reason:
+                                    visible += visibility.finalize()
+                                has_text = bool(visible_response_start(visible, self.response_config, partial=not reason))
+                                if not has_text and not reason:
+                                    # Keep failover possible until the first visible token.
+                                    if token:
+                                        pending.append(processed_data)
+                                    continue
+                            if filtered_call and not has_text and reason and reason not in ("length", "max_tokens"):
+                                break
+                            if pending:
+                                yield from pending
+                                pending.clear()
+                            if not token and not reason:
+                                continue
+                            if reason == "tool_calls":
+                                processed_data["finish_reason"] = "stop"
                         yield processed_data
                         if processed_data.get("finish_reason"):
                             if is_eventlet_active:
@@ -328,8 +365,7 @@ class LlmApiHandler(BaseApiTransport, ABC):
                 logger.info(f"Request {request_id} encountered expected error due to cancellation. Exiting gracefully. (Error: {type(e).__name__})")
                 return
             else:
-                # Genuine error; details already logged above if it was an HTTP error
-                logger.error(f"Error during streaming: {e}", exc_info=True)
+                logger.error("Provider stream failed (%s).", type(e).__name__)
                 raise
         except Exception as e:
             logger.error(f"Unexpected error during streaming: {e}", exc_info=True)
@@ -338,6 +374,15 @@ class LlmApiHandler(BaseApiTransport, ABC):
             # Clean up the abort callback
             if request_id:
                 cancellation_service.unregister_abort_callbacks(request_id)
+
+        if not visibility or (request_id and cancellation_service.is_cancelled(request_id)):
+            return
+        if not has_text and not reason:
+            has_text = bool(visible_response_start(visible + visibility.finalize(), self.response_config))
+        if pending and (has_text or not filtered_call):
+            yield from pending
+        if filtered_call and not has_text:
+            yield {"token": FilteredText(""), "finish_reason": "content_filter"}
 
     def handle_non_streaming(self, conversation: Optional[List[Dict[str, str]]] = None,
                              system_prompt: Optional[str] = None, prompt: Optional[str] = None,
@@ -360,11 +405,17 @@ class LlmApiHandler(BaseApiTransport, ABC):
             request_id (Optional[str]): The request ID for cancellation tracking.
             tools (Optional[List[Dict]]): Tool definitions in OpenAI format.
             tool_choice (Optional[Any]): Tool selection policy.
+            structured_output_schema (Optional[Dict]): Optional response schema for compatible endpoints.
 
         Returns:
-            Union[str, Dict[str, Any]]: The complete, raw text generated by the LLM,
-            or a dictionary with 'content', 'tool_calls', and 'finish_reason' keys
-            when the response includes tool calls.
+            Union[str, Dict[str, Any]]: Text, an empty string on cancellation, or a
+            dictionary with content, tool_calls and finish_reason for allowed calls.
+            CappedText preserves an explicit limit without calls. With tool_choice
+            "none", return empty FilteredText if a call has no visible accompanying text.
+
+        Raises:
+            InvalidLlmResponseError: The provider body is not a JSON object or the
+                parser rejects its structure.
         """
         # Check if already cancelled before making the request. The transport
         # repeats this check, but doing it here first avoids preparing a payload
@@ -386,6 +437,9 @@ class LlmApiHandler(BaseApiTransport, ABC):
             # The request was cancelled before or during execution.
             return ""
 
+        if not isinstance(response_json, dict):
+            raise InvalidLlmResponseError("A generation response must be a JSON object.")
+
         try:
             result = self._parse_non_stream_response(response_json)
         except Exception as e:
@@ -394,9 +448,17 @@ class LlmApiHandler(BaseApiTransport, ABC):
 
         if isinstance(result, dict):
             log_prompt_content(logger, "Raw output from the LLM", result.get('content', ''))
+            if tool_choice == "none":
+                text = provider_text(result.get("content"))
+                if result.get("tool_calls") and not visible_response_start(
+                        remove_thinking_from_text(text, self.response_config), self.response_config):
+                    if request_id and cancellation_service.is_cancelled(request_id):
+                        return ""
+                    return FilteredText("")
+                return text
             return result
         log_prompt_content(logger, "Raw output from the LLM", result)
-        return result or ""
+        return result if result is not None else ""
 
     def set_gen_input(self):
         """

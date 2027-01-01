@@ -51,15 +51,9 @@ And the following example guide on how to write a wikipedia workflow:
 # User_Documentation/LLM_Assisted_Workflow_Generation/Example_Guide_Wikipedia_Search.md
 </example_guide>
 
-And finally, here are some recommended prompting methodologies that the project maintainer, Socg,
-tends to use:
-<wilmer_prompting_methodologies>
-# User_Documentation/LLM_Assisted_Workflow_Generation/Workflow_Prompting_Methodologies_Socg.md
-</wilmer_prompting_methodologies>
-
 Along with this, here are the default endpoints and presets that are generally available to use:
 <endpoints_and_presets>
-# User_Documentation/LLM_Assisted_Workflow_Generation/Default_Endpoints_And_Presets
+# User_Documentation/LLM_Assisted_Workflow_Generation/Default_Endpoints_And_Presets.md
 </endpoints_and_presets>
 
 I'd like a workflow that will search wikipedia for whatever I'm asking about. I only want it to do a single
@@ -109,9 +103,6 @@ Sometimes LLMs tend to fail at prompt engineering, and especially in something i
 and will cut corners in some places or not be descriptive enough in others. This will help steer it in the right
 direction.
 
-To help with that regard, the final item we supply is the `Workflow_Prompting_Methodologies_Socg.md`, which is a
-forensic breakdown of how Socg appears to write prompts when using Wilmer.
-
 Along with all of that information on how to construct the prompt, we hand over a list of the default endpoints
 and presets, so it knows what to put on each node.
 
@@ -148,7 +139,7 @@ This project has the following nodes available:
 
 Along with this, here are the default endpoints and presets that are generally available to use:
 <endpoints_and_presets>
-# User_Documentation/LLM_Assisted_Workflow_Generation/Default_Endpoints_And_Presets
+# User_Documentation/LLM_Assisted_Workflow_Generation/Default_Endpoints_And_Presets.md
 </endpoints_and_presets>
 
 I'd like a workflow that...
@@ -156,12 +147,3 @@ I'd like a workflow that...
 Before we begin, please first determine if any other documentation is needed, and ask at least 3 clarifying
 questions about the request and/or your expected output.
 ```
-
-
-#### Example Code Written With This Guide
-
-Using the exact steps outlined in this guide, except dropping the wikipedia references in the example prompt, I
-generated a recursive coding proof-of-concept workflow. It was an experiment and is no longer shipped with WilmerAI, but
-the guide's steps still produce that kind of workflow.
-
-I'll continue to improve this as we go.

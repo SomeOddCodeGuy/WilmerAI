@@ -1,4 +1,5 @@
-# /Middleware/utilities/config_utils.py
+# Middleware/utilities/config_utils.py
+"""Resolve user settings, configuration files and storage paths."""
 
 import json
 import logging
@@ -169,28 +170,14 @@ def get_config_value(key):
 
 def get_liveness_tool_call():
     """
-    Retrieves the user's liveness tool call configuration, if any.
+    Read the legacy tool signature used to filter incoming conversation history.
 
-    Agentic frontends end their autonomous loop whenever a response arrives
-    with no tool call in it. When Wilmer is mid-way through a multi-turn task,
-    a response that is words alone therefore strands the task until a human
-    types something. The ``livenessToolCall`` user setting names a harmless
-    tool call (valid for the user's frontend) that the streaming response
-    handler injects into such responses so the frontend calls back and the
-    task keeps moving.
-
-    Expected shape in the user config::
-
-        "livenessToolCall": {
-            "toolName": "bash",
-            "arguments": {"command": "echo '[Wilmer] task in progress'"}
-        }
+    Matching uses the configured tool name and optional arguments. This
+    setting does not request a tool call.
 
     Returns:
-        dict or None: The validated configuration, or None if unset or malformed
-        (a malformed value is logged and treated as disabled rather than raised,
-        because liveness injection is an enhancement that must never break the
-        response path).
+        dict or None: The configured object if it names a nonblank tool,
+            otherwise None.
     """
     value = get_config_value('livenessToolCall')
     if not value:
@@ -376,7 +363,35 @@ def _legacy_discussions_root():
     return os.path.join(get_project_root_directory_path(), 'Public', 'DiscussionIds')
 
 
-def get_discussion_folder_path(discussion_id, api_key_hash=None):
+def discussion_path_is_missing(path: str) -> bool:
+    """Allow historical storage only when the preferred location is absent.
+
+    Args:
+        path (str): Preferred discussion folder or file.
+
+    Returns:
+        bool: True for a missing entry beneath a usable directory. A dangling
+            link at the entry or an ancestor can also cause FileNotFoundError
+            for a child, so inspect the nearest existing parent.
+    """
+    entry = path
+    while entry:
+        try:
+            os.lstat(entry)
+        except FileNotFoundError:
+            parent = os.path.dirname(entry)
+            if parent == entry:
+                return False
+            entry = parent
+        except OSError:
+            logger.error("Cannot inspect the selected discussion path. Check its permissions.")
+            return False
+        else:
+            return entry != path and os.path.isdir(entry)
+    return True
+
+
+def get_discussion_folder_path(discussion_id, api_key_hash=None, *, create=True):
     """
     Returns the folder where all files for a given discussion are stored.
 
@@ -387,18 +402,20 @@ def get_discussion_folder_path(discussion_id, api_key_hash=None):
     is returned so that existing data continues to be used in place for the
     lifespan of that discussion (no automatic migration).
 
-    The returned folder is created on disk if it does not already exist.
+    If creation fails, log the error and return the selected path. A later
+    request can retry there without splitting the discussion across locations.
 
     Args:
         discussion_id (str): The ID of the discussion.
         api_key_hash (str, optional): A 16-char hex hash of the API key for
             per-user directory isolation.
+        create (bool, keyword-only): Create a missing folder by default. Pass False for read-only lookups.
 
     Returns:
         str: The path to the discussion folder.
 
     Raises:
-        ValueError: If ``discussion_id`` is None.
+        ValueError: If ``discussion_id`` is None or an unsafe folder name.
     """
     if discussion_id is None:
         raise ValueError("discussion_id is required for discussion folder path construction")
@@ -421,32 +438,22 @@ def get_discussion_folder_path(discussion_id, api_key_hash=None):
         target_folder = os.path.join(target_root, discussion_id)
         legacy_folder = os.path.join(legacy_root, discussion_id)
 
-    if os.path.abspath(target_folder) == os.path.abspath(legacy_folder):
-        try:
-            os.makedirs(target_folder, exist_ok=True)
-        except OSError:
-            logger.warning("Could not create discussion folder at %s", target_folder)
-        # When target == legacy there is no alternate location to fall back to,
-        # so the target path is returned even if creation failed; the caller's
-        # subsequent open() will surface a clearer, operation-specific error.
-        return target_folder
-
-    if not os.path.exists(target_folder) and os.path.exists(legacy_folder):
+    if (os.path.abspath(target_folder) != os.path.abspath(legacy_folder)
+            and discussion_path_is_missing(target_folder) and os.path.isdir(legacy_folder)):
         return legacy_folder
+
+    if not create:
+        return target_folder
 
     try:
         os.makedirs(target_folder, exist_ok=True)
-        return target_folder
     except OSError:
-        logger.warning(
-            "Could not create target discussion folder at '%s'; falling back to legacy location.",
-            target_folder,
-        )
-        os.makedirs(legacy_folder, exist_ok=True)
-        return legacy_folder
+        # Preserve the selected path for reads and subsequent retries.
+        logger.error("Could not create the selected discussion folder. Check its path and write permissions.")
+    return target_folder
 
 
-def get_discussion_file_path(discussion_id, file_name, api_key_hash=None):
+def get_discussion_file_path(discussion_id, file_name, api_key_hash=None, *, create=True):
     """
     Constructs the file path for a discussion-related JSON file.
 
@@ -476,23 +483,24 @@ def get_discussion_file_path(discussion_id, file_name, api_key_hash=None):
         file_name (str): The base name of the file (e.g. 'memories', 'chat_summary').
         api_key_hash (str, optional): A 16-char hex hash of the API key for
             per-user directory isolation. Defaults to None.
+        create (bool, keyword-only): Create a missing folder by default. Pass False for read-only lookups.
 
     Returns:
         str: The full path to the discussion file.
 
     Raises:
-        ValueError: If ``discussion_id`` is None.
+        ValueError: If ``discussion_id`` is None or an unsafe folder name.
     """
     if discussion_id is None:
         raise ValueError("discussion_id is required for discussion file path construction")
 
-    discussion_dir = get_discussion_folder_path(discussion_id, api_key_hash=api_key_hash)
+    discussion_dir = get_discussion_folder_path(discussion_id, api_key_hash=api_key_hash, create=create)
 
     nested_path = os.path.join(discussion_dir, f'{file_name}.json')
-    if not os.path.exists(nested_path) and not api_key_hash:
+    if not api_key_hash and discussion_path_is_missing(nested_path):
         parent = os.path.dirname(discussion_dir)
         legacy_flat_path = os.path.join(parent, f'{discussion_id}_{file_name}.json')
-        if os.path.exists(legacy_flat_path):
+        if os.path.isfile(legacy_flat_path):
             logger.info("Using legacy discussion file: %s", legacy_flat_path)
             return legacy_flat_path
 
@@ -1141,7 +1149,7 @@ def get_available_shared_workflows(shared_folder_override=None):
 
     This function scans the shared workflows directory and returns a list of
     subfolder names that can be used as model identifiers in API requests.
-    Each folder should contain a DefaultWorkflow.json as the entry point.
+    Each folder should contain _DefaultWorkflow.json as the entry point.
 
     Args:
         shared_folder_override (str, optional): If provided, uses this folder name
@@ -1254,13 +1262,7 @@ def get_discussion_condensation_tracker_file_path(discussion_id, api_key_hash=No
 
 
 def get_discussion_vision_responses_file_path(discussion_id, api_key_hash=None):
-    """
-    Retrieves the file path for a discussion's vision response cache file.
-
-    This function uses `get_discussion_file_path` to build the path for
-    the `_vision_responses.json` file associated with a given discussion ID.
-    The cache stores hashed message keys mapped to their vision LLM responses,
-    so that identical images are not re-processed.
+    """Locate discussion captions and source references without creating a folder.
 
     Args:
         discussion_id (str): The ID of the discussion.
@@ -1268,8 +1270,11 @@ def get_discussion_vision_responses_file_path(discussion_id, api_key_hash=None):
 
     Returns:
         str: The full path to the discussion's vision response cache file.
+
+    Raises:
+        ValueError: If ``discussion_id`` is None or an unsafe folder name.
     """
-    return get_discussion_file_path(discussion_id, 'vision_responses', api_key_hash=api_key_hash)
+    return get_discussion_file_path(discussion_id, 'vision_responses', api_key_hash=api_key_hash, create=False)
 
 
 def get_discussion_chat_summary_file_path(discussion_id, api_key_hash=None):
@@ -1293,12 +1298,9 @@ def get_discussion_state_document_file_path(discussion_id, api_key_hash=None):
     """
     Retrieves the file path for a discussion's state document.
 
-    The state document is a single, continuously updated document holding the
-    current ground-truth state of the conversation's subject matter (for
-    example a user profile for an assistant persona, or world state for a
-    roleplay). Unlike the other discussion artefacts it is stored as markdown
-    (``state_document.md``) so users can read and hand-edit it directly when
-    encryption is not active.
+    A workflow can use ``state_document.md`` for a project brief or another
+    running record. Users can read and edit the Markdown file directly when
+    encryption is off and the file is stored as plain text.
 
     Args:
         discussion_id (str): The ID of the discussion.
@@ -1423,10 +1425,8 @@ def get_redact_log_output() -> bool:
     """
     Retrieves the ``redactLogOutput`` configuration setting.
 
-    When True, all sensitive content (prompts, LLM responses, payloads)
-    is redacted from console and file log output, regardless of whether
-    encryption is enabled. When False (the default), log output is
-    unredacted unless encryption-based redaction is active.
+    Enables request log redaction independently of encryption. Callers
+    must use the sensitive logging helpers for this setting to apply.
 
     Returns:
         bool: Whether log redaction is enabled.

@@ -220,7 +220,7 @@ def Invoke(*args, **kwargs):
 def test_run_dynamic_module_adds_project_root_to_sys_path(tmp_path, mocker):
     """
     Tests that the loader puts the project root on sys.path so a dynamic module can
-    import sibling project packages (e.g. Public.workflow_python_scripts._isevendays_mcp_scripts.*). A unique fake root is
+    import sibling project packages. A unique fake root is
     injected via the resolver so the assertion is not confounded by the real repo
     root already being on sys.path under pytest (pythonpath=.).
     """

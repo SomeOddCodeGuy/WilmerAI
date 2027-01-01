@@ -3,7 +3,9 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from Middleware.models.generated_text import CappedText
 from Middleware.workflows.models.execution_context import ExecutionContext
+from Middleware.workflows.tools import slow_but_quality_rag_tool as rag
 from Middleware.workflows.tools.slow_but_quality_rag_tool import SlowButQualityRAGTool
 
 
@@ -59,7 +61,9 @@ class TestSlowButQualityRAGTool:
         ('Some text before\n[{"item": 1}, {"item": 2}]\nand after', [{"item": 1}, {"item": 2}]),
         ('```json\n[{"item": "test"}]\n```', [{"item": "test"}]),
         ('This is not json', None),
+        ('```json\n  \n```', None),
         ('{"key": "malformed",}', None),
+        ('[{"key": "complete"},', None),
         ('', None),
         (None, None)
     ])
@@ -67,6 +71,15 @@ class TestSlowButQualityRAGTool:
         """Tests the static method for parsing JSON from LLM string outputs."""
         result = SlowButQualityRAGTool._parse_llm_json_output(llm_output)
         assert result == expected
+
+    def test_vector_parse_limit_defers_work(self):
+        with patch("json.loads", side_effect=ValueError("Integer conversion limit")):
+            assert SlowButQualityRAGTool._parse_llm_json_output("[1]") is None
+
+    def test_parse_error_omits_generated_text(self, caplog):
+        assert SlowButQualityRAGTool._parse_llm_json_output('{"title": "private title",}') is None
+        assert "Failed to decode extracted JSON" in caplog.text
+        assert "private title" not in caplog.text
 
     @patch('Middleware.workflows.tools.slow_but_quality_rag_tool.vector_db_utils')
     @patch('Middleware.workflows.tools.slow_but_quality_rag_tool.SlowButQualityRAGTool._parse_llm_json_output')
@@ -93,40 +106,27 @@ class TestSlowButQualityRAGTool:
             api_key=mock_context.api_key
         )
 
-        assert mock_vector_db.add_memory_to_vector_db.call_count == 2
-        mock_vector_db.add_memory_to_vector_db.assert_called_with(
-            mock_context.discussion_id,
-            "A test summary.",
-            json.dumps({"title": "Test", "summary": "A test summary.", "entities": [], "key_phrases": []}),
-            api_key_hash=mock_context.api_key_hash,
-            index_topics=False,
-        )
-
-        assert mock_vector_db.add_vector_check_hash.call_count == 2
-        mock_vector_db.add_vector_check_hash.assert_any_call(
-            mock_context.discussion_id, "hash1", api_key_hash=mock_context.api_key_hash
-        )
-        mock_vector_db.add_vector_check_hash.assert_any_call(
-            mock_context.discussion_id, "hash2", api_key_hash=mock_context.api_key_hash
-        )
+        assert mock_vector_db.store_vector_chunk.call_count == 2
+        for bookmark in ("hash1", "hash2"):
+            mock_vector_db.store_vector_chunk.assert_any_call(
+                mock_context.discussion_id, [mock_parse_json.return_value], bookmark,
+                api_key_hash=mock_context.api_key_hash, index_topics=False,
+            )
 
     @patch('Middleware.workflows.tools.slow_but_quality_rag_tool.vector_db_utils')
     @patch('Middleware.workflows.tools.slow_but_quality_rag_tool.SlowButQualityRAGTool._parse_llm_json_output')
     def test_failed_vector_add_does_not_log_hash(self, mock_parse_json, mock_vector_db, mock_context):
-        """A memory the DB refused to store (add returns None) must not count as
-        a success: the chunk hash stays unlogged so the chunk is retried on the
-        next memory cycle instead of being silently lost."""
+        """A rejected transaction must leave the chunk eligible for retry."""
         tool = SlowButQualityRAGTool()
         config = {'vectorMemoryWorkflowName': 'test-vector-workflow'}
         hashed_chunks = [("first chunk", "hash1")]
 
         mock_context.workflow_manager.run_custom_workflow.return_value = '{}'
         mock_parse_json.return_value = {"title": "T", "summary": "S", "entities": [], "key_phrases": []}
-        mock_vector_db.add_memory_to_vector_db.return_value = None
+        mock_vector_db.store_vector_chunk.return_value = []
 
-        tool.generate_and_store_vector_memories(hashed_chunks, config, mock_context)
-
-        mock_vector_db.add_memory_to_vector_db.assert_called_once()
+        assert tool.generate_and_store_vector_memories(hashed_chunks, config, mock_context) == 0
+        mock_vector_db.store_vector_chunk.assert_called_once()
         mock_vector_db.add_vector_check_hash.assert_not_called()
 
     @patch('Middleware.workflows.tools.slow_but_quality_rag_tool.vector_db_utils')
@@ -150,16 +150,12 @@ class TestSlowButQualityRAGTool:
 
         mock_llm_service.return_value.initialize_llm_handler.assert_called_once()
         mock_process_chunk.assert_called_once()
+        system_prompt = mock_process_chunk.call_args.args[2]
+        assert all(key in system_prompt for key in ("title", "summary", "entities", "key_phrases", "[]"))
         mock_parser.assert_called_once()
-        mock_vector_db.add_memory_to_vector_db.assert_called_once_with(
-            mock_context.discussion_id,
-            "Direct summary.",
-            json.dumps({"title": "Direct", "summary": "Direct summary.", "entities": ["a"], "key_phrases": ["b"]}),
-            api_key_hash=mock_context.api_key_hash,
-            index_topics=False,
-        )
-        mock_vector_db.add_vector_check_hash.assert_called_once_with(
-            mock_context.discussion_id, "chunk_hash", api_key_hash=mock_context.api_key_hash
+        mock_vector_db.store_vector_chunk.assert_called_once_with(
+            mock_context.discussion_id, [mock_parser.return_value], "chunk_hash",
+            api_key_hash=mock_context.api_key_hash, index_topics=False,
         )
 
     @patch('Middleware.workflows.tools.slow_but_quality_rag_tool.vector_db_utils')
@@ -177,13 +173,9 @@ class TestSlowButQualityRAGTool:
 
         tool.generate_and_store_vector_memories(hashed_chunks, config, mock_context)
 
-        mock_vector_db.add_memory_to_vector_db.assert_called_once_with(
-            mock_context.discussion_id,
-            "S.",
-            json.dumps({"title": "T", "summary": "S.", "entities": [], "key_phrases": [],
-                        "topics": ["board games"]}),
-            api_key_hash=mock_context.api_key_hash,
-            index_topics=True,
+        mock_vector_db.store_vector_chunk.assert_called_once_with(
+            mock_context.discussion_id, [mock_parse_json.return_value], "hash1",
+            api_key_hash=mock_context.api_key_hash, index_topics=True,
         )
 
     def test_perform_keyword_search_routes_correctly(self, mock_context):
@@ -315,6 +307,8 @@ class TestSlowButQualityRAGTool:
         assert resolve({'condensationLockTimeoutSeconds': 0}) == 0.0
         assert resolve({'condensationLockTimeoutSeconds': -1}) == -1.0
         assert resolve({'condensationLockTimeoutSeconds': 'nope'}) == float(DEFAULT)
+        for invalid in ('nan', 'inf', 1e40, 10 ** 400):
+            assert resolve({'condensationLockTimeoutSeconds': invalid}) == float(DEFAULT)
 
     @patch('Middleware.workflows.tools.slow_but_quality_rag_tool.os.path.exists', return_value=True)
     @patch('Middleware.workflows.tools.slow_but_quality_rag_tool.load_config')
@@ -327,7 +321,7 @@ class TestSlowButQualityRAGTool:
             mock_path_exists, mock_context, caplog
     ):
         """If the per-discussion condensation lock can't be acquired within the bound, the
-        node skips this round (no unlocked write) instead of blocking forever (PASS2-005)."""
+        node skips this round (no unlocked write) instead of blocking indefinitely."""
         from Middleware.workflows.tools.slow_but_quality_rag_tool import _get_condensation_lock
 
         tool = SlowButQualityRAGTool()
@@ -811,7 +805,7 @@ class TestSlowButQualityRAGTool:
             tool.handle_discussion_id_flow(mock_context)
             mock_process.assert_not_called()
 
-    # --- Invariant K (memory half): wilmerContextEstimationLevel scales the memory
+    # --- wilmerContextEstimationLevel scales the memory
     # chunk-size thresholds. Config-local (lives in the discussion-id workflow config),
     # applied whenever set with NO clampPromptToContextWindow gating; conservative /
     # absent leaves the thresholds unchanged. ---
@@ -1334,25 +1328,20 @@ class TestProcessNewMemoryChunks:
            return_value=[("existing summary", "existing_hash")])
     @patch('Middleware.workflows.tools.slow_but_quality_rag_tool.get_discussion_memory_file_path',
            return_value='/fake/memories.json')
-    def test_appends_split_results_to_existing_chunks(
+    def test_appends_summaries_to_existing_chunks(
             self, mock_get_path, mock_read_hashes, mock_update_chunks, mock_context
     ):
-        """The RAG output is split on --rag_break--, each summary is paired with its
-        chunk hash, and the file is overwritten with existing + new pairs."""
+        """Each generated summary is paired with its source hash after the existing pairs."""
         tool = SlowButQualityRAGTool()
         chunks = ["chunk one", "chunk two"]
         hash_chunks = [("chunk one", "h1"), ("chunk two", "h2")]
         workflow_config = {'endpointName': 'test-endpoint'}
 
-        with patch.object(tool, 'perform_rag_on_memory_chunk',
-                          return_value="s1--rag_break--s2") as mock_rag:
+        with patch.object(tool, '_summarize_memory_chunks', return_value=["s1", "s2"]) as mock_rag:
             tool.process_new_memory_chunks(chunks, hash_chunks, "sys", "prompt",
                                            workflow_config, mock_context)
 
-        mock_rag.assert_called_once_with(
-            "sys", "prompt", "chunk one--ChunkBreak--chunk two", mock_context,
-            workflow_config, "--rag_break--", 3
-        )
+        mock_rag.assert_called_once_with("sys", "prompt", chunks, mock_context, workflow_config)
         mock_update_chunks.assert_called_once_with(
             [("existing summary", "existing_hash"), ("s1", "h1"), ("s2", "h2")],
             '/fake/memories.json', mode="overwrite", encryption_key=None
@@ -1362,27 +1351,22 @@ class TestProcessNewMemoryChunks:
     @patch('Middleware.workflows.tools.slow_but_quality_rag_tool.read_chunks_with_hashes', return_value=[])
     @patch('Middleware.workflows.tools.slow_but_quality_rag_tool.get_discussion_memory_file_path',
            return_value='/fake/memories.json')
-    def test_result_hash_count_mismatch_truncates_and_warns(
+    def test_result_hash_count_mismatch_skips_batch_and_warns(
             self, mock_get_path, mock_read_hashes, mock_update_chunks, mock_context, caplog
     ):
-        """When the LLM returns more summaries than there are hashed chunks, the zip
-        truncates to the shorter list and a warning is logged."""
+        """Extra summaries make the mapping to source hashes ambiguous."""
         tool = SlowButQualityRAGTool()
         chunks = ["chunk one", "chunk two"]
         hash_chunks = [("chunk one", "h1"), ("chunk two", "h2")]
 
-        with patch.object(tool, 'perform_rag_on_memory_chunk',
-                          return_value="s1--rag_break--s2--rag_break--s3"):
+        with patch.object(tool, '_summarize_memory_chunks', return_value=["s1", "s2", "s3"]):
             with caplog.at_level(
                 "WARNING", logger="Middleware.workflows.tools.slow_but_quality_rag_tool"
             ):
                 tool.process_new_memory_chunks(chunks, hash_chunks, "sys", "prompt",
                                                {}, mock_context)
 
-        mock_update_chunks.assert_called_once_with(
-            [("s1", "h1"), ("s2", "h2")],
-            '/fake/memories.json', mode="overwrite", encryption_key=None
-        )
+        mock_update_chunks.assert_not_called()
         assert any("does not match" in r.getMessage() for r in caplog.records)
 
 
@@ -1523,7 +1507,7 @@ class TestGenerateAndStoreVectorMemoriesNegativePaths:
             result = tool.generate_and_store_vector_memories(hashed_chunks, config, mock_context)
 
         assert result == 0
-        mock_vector_db.add_memory_to_vector_db.assert_not_called()
+        mock_vector_db.store_vector_chunk.assert_not_called()
         mock_vector_db.add_vector_check_hash.assert_not_called()
 
     @patch('Middleware.workflows.tools.slow_but_quality_rag_tool.vector_db_utils')
@@ -1542,15 +1526,14 @@ class TestGenerateAndStoreVectorMemoriesNegativePaths:
             {"title": "B", "summary": "Summary B", "entities": [], "key_phrases": []},
         ])
 
+        mock_vector_db.store_vector_chunk.return_value = [(1, "Summary A"), (2, "Summary B")]
         with patch.object(SlowButQualityRAGTool, 'process_single_chunk', return_value=llm_output):
             result = tool.generate_and_store_vector_memories(hashed_chunks, config, mock_context)
 
         assert result == 2
-        assert mock_vector_db.add_memory_to_vector_db.call_count == 2
-        stored_summaries = [c[0][1] for c in mock_vector_db.add_memory_to_vector_db.call_args_list]
-        assert stored_summaries == ["Summary A", "Summary B"]
-        mock_vector_db.add_vector_check_hash.assert_called_once_with(
-            mock_context.discussion_id, "h1", api_key_hash=mock_context.api_key_hash
+        mock_vector_db.store_vector_chunk.assert_called_once_with(
+            mock_context.discussion_id, json.loads(llm_output), "h1",
+            api_key_hash=mock_context.api_key_hash, index_topics=False,
         )
 
     @patch('Middleware.workflows.tools.slow_but_quality_rag_tool.vector_db_utils')
@@ -1569,14 +1552,14 @@ class TestGenerateAndStoreVectorMemoriesNegativePaths:
             {"title": "B", "summary": "Summary B", "entities": [], "key_phrases": []},
         ])
 
+        mock_vector_db.store_vector_chunk.return_value = [(1, "Summary B")]
         with patch.object(SlowButQualityRAGTool, 'process_single_chunk', return_value=llm_output):
             result = tool.generate_and_store_vector_memories(hashed_chunks, config, mock_context)
 
         assert result == 1
-        mock_vector_db.add_memory_to_vector_db.assert_called_once()
-        assert mock_vector_db.add_memory_to_vector_db.call_args[0][1] == "Summary B"
-        mock_vector_db.add_vector_check_hash.assert_called_once_with(
-            mock_context.discussion_id, "h1", api_key_hash=mock_context.api_key_hash
+        mock_vector_db.store_vector_chunk.assert_called_once_with(
+            mock_context.discussion_id, [json.loads(llm_output)[1]], "h1",
+            api_key_hash=mock_context.api_key_hash, index_topics=False,
         )
 
     @patch('Middleware.workflows.tools.slow_but_quality_rag_tool.vector_db_utils')
@@ -1596,7 +1579,7 @@ class TestGenerateAndStoreVectorMemoriesNegativePaths:
         assert result == 0
         mock_process.assert_not_called()
         mock_context.workflow_manager.run_custom_workflow.assert_not_called()
-        mock_vector_db.add_memory_to_vector_db.assert_not_called()
+        mock_vector_db.store_vector_chunk.assert_not_called()
         mock_vector_db.add_vector_check_hash.assert_not_called()
 
 
@@ -1904,6 +1887,7 @@ class TestCondenseMemories:
             tool.condense_memories("disc123", config, mock_context)
             mock_process.assert_not_called()
 
+    @pytest.mark.parametrize("response", ["", CappedText("Partial recap")])
     @patch('Middleware.workflows.tools.slow_but_quality_rag_tool.write_condensation_tracker')
     @patch('Middleware.workflows.tools.slow_but_quality_rag_tool.update_chunks_with_hashes')
     @patch('Middleware.workflows.tools.slow_but_quality_rag_tool.LlmHandlerService')
@@ -1917,9 +1901,9 @@ class TestCondenseMemories:
            return_value='/fake/memories.json')
     def test_empty_llm_response_preserves_originals(
             self, mock_mem_path, mock_read_chunks, mock_tracker_path, mock_read_tracker,
-            mock_get_endpoint, mock_llm_service, mock_update_chunks, mock_write_tracker, mock_context
+            mock_get_endpoint, mock_llm_service, mock_update_chunks, mock_write_tracker, mock_context, response
     ):
-        """Tests that empty LLM response aborts condensation and preserves original memories."""
+        """Tests that an incomplete response aborts condensation and preserves original memories."""
         tool = SlowButQualityRAGTool()
         config = {
             'condenseMemories': True,
@@ -1932,7 +1916,7 @@ class TestCondenseMemories:
         mock_read_chunks.return_value = [(f"memory {i}", f"hash{i}") for i in range(5)]
         mock_read_tracker.return_value = {}
 
-        with patch.object(tool, 'process_single_chunk', return_value="") as mock_process:
+        with patch.object(tool, 'process_single_chunk', return_value=response):
             tool.condense_memories("disc123", config, mock_context)
 
         mock_update_chunks.assert_not_called()
@@ -2384,13 +2368,13 @@ class TestStateDocumentUpdate:
 
         mock_context.workflow_manager.run_custom_workflow.assert_not_called()
 
-    @pytest.mark.parametrize("bad_output", [None, '', '   \n  '])
+    @pytest.mark.parametrize("bad_output", [None, '', '   \n  ', CappedText('Partial brief')])
     @patch('Middleware.workflows.tools.slow_but_quality_rag_tool.write_plain_text_file')
     @patch('Middleware.workflows.tools.slow_but_quality_rag_tool.read_plain_text_file')
     @patch('Middleware.workflows.tools.slow_but_quality_rag_tool.get_discussion_state_document_file_path')
     def test_empty_workflow_output_keeps_existing_document(self, mock_path, mock_read, mock_write,
                                                            mock_context, bad_output):
-        """Tests that an empty or whitespace merge output never overwrites the document."""
+        """An incomplete merge must preserve even a short project brief."""
         tool = SlowButQualityRAGTool()
         mock_read.return_value = 'current document'
         mock_context.workflow_manager.run_custom_workflow.return_value = bad_output
@@ -2452,8 +2436,23 @@ class TestStateDocumentUpdate:
         mock_write.assert_not_called()
 
 
+@patch.object(rag, "get_current_username", new=lambda: "project")
 class TestStateDocumentIntegration:
     """Tests for the state document hook inside generate_and_store_vector_memories."""
+
+    @patch.object(rag, "vector_db_utils")
+    def test_missing_merge_workflow_reports_configuration_after_commit(self, db, mock_context, caplog):
+        """Keep the committed fact and tell the operator why the state update was skipped."""
+        config = dict(vectorMemoryWorkflowName="extract", useStateDocument=True)
+        mock_context.workflow_manager.run_custom_workflow.return_value = json.dumps(
+            dict(title="Plan", summary="Selected blue.", entities=[], key_phrases=[]))
+        db.store_vector_chunk.return_value = [(1, "Selected blue.")]
+
+        tool = SlowButQualityRAGTool()
+        assert tool.generate_and_store_vector_memories([("Source", "hash")], config, mock_context) == 1
+        assert "no stateDocumentWorkflowName is configured" in caplog.text
+        assert mock_context.workflow_manager.run_custom_workflow.call_count == 1
+        db.pending_state_facts.assert_not_called()
 
     @patch('Middleware.workflows.tools.slow_but_quality_rag_tool.vector_db_utils')
     @patch('Middleware.workflows.tools.slow_but_quality_rag_tool.SlowButQualityRAGTool._parse_llm_json_output')
@@ -2466,10 +2465,12 @@ class TestStateDocumentIntegration:
         mock_parse_json.return_value = {"title": "T", "summary": "A stored fact.",
                                         "entities": [], "key_phrases": []}
 
+        mock_vector_db.pending_state_facts.return_value = []
+        mock_vector_db.store_vector_chunk.return_value = [(1, "A stored fact.")]
         with patch.object(tool, '_update_state_document') as mock_update:
             tool.generate_and_store_vector_memories([("chunk text", "hash1")], config, mock_context)
 
-        mock_update.assert_called_once_with(config, mock_context, ["A stored fact."])
+        mock_update.assert_called_once_with(config, mock_context, ["A stored fact."], source_chunk="chunk text")
 
     @patch('Middleware.workflows.tools.slow_but_quality_rag_tool.vector_db_utils')
     @patch('Middleware.workflows.tools.slow_but_quality_rag_tool.SlowButQualityRAGTool._parse_llm_json_output')
@@ -2498,7 +2499,10 @@ class TestStateDocumentIntegration:
                                         "entities": [], "key_phrases": []}
 
         call_order = []
-        mock_vector_db.add_vector_check_hash.side_effect = lambda *a, **k: call_order.append('hash')
+        mock_vector_db.pending_state_facts.return_value = []
+        mock_vector_db.store_vector_chunk.side_effect = (
+            lambda *a, **k: call_order.append('hash') or [(1, 'A stored fact.')]
+        )
         with patch.object(tool, '_update_state_document',
                           side_effect=lambda *a, **k: call_order.append('update')):
             tool.generate_and_store_vector_memories([("chunk text", "hash1")], config, mock_context)
@@ -2686,7 +2690,7 @@ class TestEmbeddingWriteHook:
         mock_context.workflow_manager.run_custom_workflow.return_value = 'raw output'
         mock_parse_json.return_value = {"title": "T", "summary": "A stored fact.",
                                         "entities": [], "key_phrases": []}
-        mock_vector_db.add_memory_to_vector_db.return_value = 7
+        mock_vector_db.store_vector_chunk.return_value = [(7, "A stored fact.")]
 
         with patch.object(tool, '_store_embeddings_for_new_memories') as mock_hook:
             tool.generate_and_store_vector_memories([("chunk text", "hash1")], config, mock_context)
@@ -2698,18 +2702,12 @@ class TestCondensationLockRegistry:
     """Tests for the bounded per-discussion condensation lock registry."""
 
     @pytest.fixture(autouse=True)
-    def _isolated_registry(self):
-        """Save and restore the module-level lock registry so these tests neither
-        see nor leak entries from other tests."""
-        from Middleware.workflows.tools.slow_but_quality_rag_tool import (
-            _condensation_locks, _condensation_locks_guard)
-        with _condensation_locks_guard:
-            saved = dict(_condensation_locks)
-            _condensation_locks.clear()
-        yield
-        with _condensation_locks_guard:
-            _condensation_locks.clear()
-            _condensation_locks.update(saved)
+    def _isolated_registry(self, mocker):
+        """Isolate both the idle cache and references retained by earlier callers."""
+        from weakref import WeakValueDictionary
+
+        mocker.patch.object(rag, "_condensation_locks", {})
+        mocker.patch.object(rag, "_live_condensation_locks", WeakValueDictionary())
 
     def test_same_discussion_returns_same_lock(self):
         """Repeated requests for one discussion must return the identical lock object,
@@ -2735,9 +2733,7 @@ class TestCondensationLockRegistry:
         assert set(rag_module._condensation_locks) == {"disc-b", "disc-c"}
 
     def test_held_oldest_lock_is_never_evicted(self, mocker):
-        """A currently-held lock must survive eviction (dropping it would allow a
-        second thread to condense the same memory file concurrently); the registry
-        temporarily exceeds the cap instead."""
+        """Keep the held lock and evict an idle entry to stay within the cap."""
         from Middleware.workflows.tools import slow_but_quality_rag_tool as rag_module
 
         mocker.patch.object(rag_module, '_MAX_CONDENSATION_LOCKS', 2)
@@ -2751,7 +2747,7 @@ class TestCondensationLockRegistry:
             lock_a.release()
 
         assert rag_module._condensation_locks["disc-a"] is lock_a
-        assert set(rag_module._condensation_locks) == {"disc-a", "disc-b", "disc-c"}
+        assert set(rag_module._condensation_locks) == {"disc-a", "disc-c"}
         assert lock_c is rag_module._condensation_locks["disc-c"]
 
     def test_existing_discussion_at_cap_does_not_evict(self, mocker):
@@ -2765,3 +2761,90 @@ class TestCondensationLockRegistry:
 
         assert rag_module._get_condensation_lock("disc-a") is lock_a
         assert set(rag_module._condensation_locks) == {"disc-a", "disc-b"}
+
+
+@pytest.mark.parametrize("failure", ["", "```json\n \n```", "capped", "malformed", "not text"])
+@pytest.mark.parametrize("no_facts", ["[]", "```json\n[]\n```"])
+def test_vector_progress_resumes_before_the_first_incomplete_chunk(mocker, mock_context, failure, no_facts):
+    responses = {
+        "capped": CappedText("[]"),
+        "malformed": '[{"title":"revision","summary":"pending","entities":[],"key_phrases":[]}',
+        "not text": {"tool_calls": []},
+    }
+    valid = json.dumps({"title": "revision", "summary": "approved", "entities": [], "key_phrases": []})
+    run = mock_context.workflow_manager.run_custom_workflow
+    run.side_effect = [valid, responses.get(failure, failure), no_facts, valid]
+    mock_context.messages = [{"role": "user", "content": f"update {i}"} for i in range(3)]
+    mocker.patch.object(rag, "load_config", return_value={
+        "lookbackStartTurn": 0, "vectorMemoryChunkEstimatedTokenSize": 1,
+        "useVectorForQualityMemory": True, "vectorMemoryWorkflowName": "extract"})
+    db = mocker.patch.object(rag, "vector_db_utils")
+    hashes = []
+    db.get_vector_check_hash_history.side_effect = lambda *args, **kwargs: hashes[::-1]
+
+    def acknowledge(discussion_id, memories, bookmark, **kwargs):
+        hashes.append(bookmark)
+        return [(len(hashes), memories[0]["summary"])]
+
+    db.store_vector_chunk.side_effect = acknowledge
+    expected = [rag.hash_single_message(message) for message in mock_context.messages]
+    SlowButQualityRAGTool().handle_discussion_id_flow(mock_context)
+    assert hashes == expected[:1]
+    assert run.call_count == 2
+    SlowButQualityRAGTool().handle_discussion_id_flow(mock_context)
+    assert hashes == [expected[0], expected[2]]  # [] alone has no bookmark.
+    assert db.store_vector_chunk.call_count == 2
+    assert run.call_args_list[1].kwargs["scoped_inputs"] == run.call_args_list[2].kwargs["scoped_inputs"]
+    SlowButQualityRAGTool().handle_discussion_id_flow(mock_context)
+    assert run.call_count == 4
+
+
+def test_explicit_empty_review_alone_is_reconsidered_next_turn(mocker, mock_context):
+    run = mock_context.workflow_manager.run_custom_workflow
+    run.side_effect = ["[]", json.dumps({"title": "Plan", "summary": "Chosen", "entities": [], "key_phrases": []})]
+    db = mocker.patch.object(rag, "vector_db_utils")
+    config = {"vectorMemoryWorkflowName": "extract"}
+    tool = SlowButQualityRAGTool()
+    assert tool.generate_and_store_vector_memories([("first", "h1")], config, mock_context) == 0
+    db.store_vector_chunk.assert_not_called()
+    db.store_vector_chunk.return_value = [(1, "Chosen")]
+    assert tool.generate_and_store_vector_memories([("first and second", "h2")], config, mock_context) == 1
+    db.store_vector_chunk.assert_called_once()
+    assert db.store_vector_chunk.call_args.args[2] == "h2"
+
+
+def test_unreadable_chat_summary_defers_file_memory_until_healthy(mocker, mock_context):
+    tool = SlowButQualityRAGTool()
+    mocker.patch.object(rag, "get_discussion_memory_file_path", return_value="memories")
+    mocker.patch.object(rag, "read_chunks_with_hashes", return_value=[])
+    mocker.patch.object(tool.memory_service, "get_current_summary", side_effect=[PermissionError, "prior"])
+    mocker.patch.object(rag, "get_endpoint_config", return_value={})
+    mocker.patch.object(rag, "LlmHandlerService")
+    generate = mocker.patch.object(tool, "process_single_chunk", return_value="new")
+    save = mocker.patch.object(rag, "update_chunks_with_hashes")
+    args = (["source"], [("source", "hash")], "", "[Chat_Summary]", {}, mock_context)
+    assert tool.process_new_memory_chunks(*args) is False
+    generate.assert_not_called()
+    save.assert_not_called()
+    assert tool.process_new_memory_chunks(*args) is True
+    assert generate.call_args.args[1] == "prior"
+    assert save.call_args.args[0] == [("new", "hash")]
+
+def test_empty_tool_receipts_do_not_bookmark_unrelated_turns(mocker, mock_context):
+    mocker.patch.object(rag, "load_config", return_value={
+        "lookbackStartTurn": 0, "vectorMemoryChunkEstimatedTokenSize": 1,
+        "useVectorForQualityMemory": True, "vectorMemoryWorkflowName": "extract"})
+    db = mocker.patch.object(rag, "vector_db_utils")
+    db.get_vector_check_hash_history.return_value = []
+    mock_context.messages = [
+        {"role": "user", "content": "Keep the existing deadline."},
+        {"role": "tool", "content": ""},
+        {"role": "user", "content": "Ship on Friday."},
+        {"role": "tool", "content": ""},
+    ]
+    tool = SlowButQualityRAGTool()
+    store = mocker.patch.object(tool, "generate_and_store_vector_memories", return_value=0)
+    tool.handle_discussion_id_flow(mock_context)
+    assert [key for _, key in store.call_args.args[0]] == [
+        rag.hash_single_message(mock_context.messages[i]) for i in (0, 2)
+    ]

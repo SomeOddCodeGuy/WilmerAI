@@ -1,18 +1,21 @@
 ## The `MCPToolCall` Node
 
-The `MCPToolCall` node invokes a single tool on a Model Context Protocol (MCP) server. The server, tool name, and
-arguments are all decided by the workflow author; the LLM is not in the loop. This node is the deterministic
-primitive for MCP tool use; for many common patterns (fetch this file, query this database, call this API exposed by
-an MCP server) it is the only piece you need.
+The `MCPToolCall` node invokes one tool on a Model Context Protocol (MCP) server when the workflow reaches it.
+The workflow author configures the server, tool name, and argument template.
 
-If you want the LLM to choose what to call out of a set of MCP tools, that is a separate, agentic pattern; it is not
-covered by this node.
+Use literal `server` and `tool` values to keep those choices fixed. Workflow variables can supply arguments.
 
 -----
 
 ### **JSON Configuration**
 
 #### **Complete Example**
+
+Copy `Public/Configs/MCPServers/_examples/_example-stdio-filesystem.json` to
+`Public/Configs/MCPServers/filesystem.json`. Set the command to your installed server and its allowed
+directory to a dedicated notes folder. Check that it offers `read_file` and replace the example path
+with an existing file in that folder. This example requires a `[DiscussionId]` tag such as
+`[DiscussionId]pilot[/DiscussionId]` for `pilot.txt`. The ID selects a filename and provides no access control.
 
 ```json
 {
@@ -22,7 +25,7 @@ covered by this node.
   "server": "filesystem",
   "tool": "read_file",
   "arguments": {
-    "path": "/data/notes/{userId}.txt"
+    "path": "/data/notes/{Discussion_Id}.txt"
   },
   "timeout": 15,
   "onError": "raise"
@@ -151,7 +154,7 @@ The following fields support variable substitution:
 You can reference any of Wilmer's standard variables:
 
 * Other agent outputs: `{agent1Output}`, `{agent2Output}`, ...
-* Built-in variables: `{Discussion_Id}`, `{YYYY_MM_DD}`, `{userInput}`, etc.
+* Built-in variables: `{Discussion_Id}`, `{YYYY_MM_DD}`, `{chat_user_prompt_last_one}`, etc.
 * Custom workflow variables.
 
 Non-string values in `arguments` (numbers, booleans, lists of non-strings) are passed through untouched.
@@ -166,15 +169,18 @@ The node returns a string. The exact content depends on what the MCP server's to
 * Otherwise, the node concatenates the `text` fields of all `content` parts and returns the result.
 * Non-text content blocks fall back to a JSON dump of their fields.
 
-In the `onError: "return"` case on failure, the node returns the error message as the output string.
+With `onError: "return"`, a failed call gives later nodes an error string. As the responder,
+the node sends no reply text for that failure. Inserting the string into a prompt or reply
+can still expose details.
 
 -----
 
 ### **Privacy and Network Behavior**
 
-`MCPToolCall` only contacts the MCP servers configured under `Public/Configs/MCPServers/`. Wilmer never adds
-anything to the call beyond what you write in the node config. For stdio servers, the only "network" activity is the
-subprocess itself; for SSE and streamable HTTP, the outbound traffic is exactly the request you have configured.
+Wilmer resolves the server name, tool and argument strings, opens the configured transport and initializes
+an MCP session before sending the tool call. Arguments can include conversation data. HTTP transports
+can send configured headers. A stdio server runs as a local subprocess. Servers can access files or make
+their own network requests according to their permissions. Review the server and the values you send.
 
 -----
 
@@ -185,9 +191,4 @@ subprocess itself; for SSE and streamable HTTP, the outbound traffic is exactly 
   `{agentNOutput}` variables.
 * **Branch on tool failure:** set `onError: "return"` and follow with a `Conditional` node that matches the error
   string.
-* **Let the LLM decide which tool to call:** this is an agentic pattern outside the scope of `MCPToolCall`. Use the
-  agentic MCP tools workflow (`Public/workflow_python_scripts/_isevendays_mcp_scripts/`, see the
-  [agentic MCP tools guide](../../../../../Public/workflow_python_scripts/_isevendays_mcp_scripts/README_MCP_TOOLS.md) and the
-  [MCP Support guide](../../../Core_Features/MCP_Support.md)), or simulate a constrained version with a `Standard`
-  LLM node that emits a tool-name choice, followed by a `Conditional` that dispatches to one of several
-  `MCPToolCall` nodes.
+* **Model-selected calls:** configure MCP in a compatible frontend or harness so that client manages execution.

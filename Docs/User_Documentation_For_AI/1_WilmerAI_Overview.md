@@ -66,7 +66,7 @@ Illustrative fragment; replace omitted content before using it in a configuratio
 
 ```text
 {
-  "my_custom_var": "Reusable text or persona definition",
+  "my_custom_var": "Reusable instructions",
   "nodes": [
     {
       "title": "Step 1",
@@ -90,20 +90,23 @@ Illustrative fragment; replace omitted content before using it in a configuratio
 
 ## Responder Node
 
-The last node in the top-level workflow automatically becomes the responder (its output goes to the frontend). You
-rarely need `"returnToUser": true`; that flag overrides the default and is only for niche cases where you want a
-mid-workflow node to respond while later nodes continue running (e.g., memory generation after response).
+To select an earlier responder, set `"is_responder": true` (legacy alias `returnToUser`). The first
+selected node supplies the reply. Otherwise the last node responds. Later nodes still run, and
+non-streaming requests wait for them to finish.
 
 ## Tool Call Passthrough
 
 Set `"allowTools": true` on the responding `Standard` node to forward tool definitions from the frontend to the backend
 LLM and relay tool call responses back. Only useful on the responding node. Add `"lowercaseToolCallFunctionNames": true`
-if the backend LLM produces capitalized function names (common with local models like Gemma and Qwen).
+if the client expects lowercase function names. A forced function keeps its original spelling.
 
-For multi-round tool loops through authored-prompt responders, add `"appendNativeToolExchange": true` (delivers the
-trailing tool exchange natively). On backends declaring a `structuredOutput` mechanism in their ApiType, demanded
-calls (`tool_choice` forced/`"required"`) are grammar-enforced automatically, and `"structuredOutputFile"` pins any
-node's output to a JSON Schema from `Configs/StructuredOutputs/`. See 2_Features_Reference for details.
+The shared General and Task examples include tool results in their XML prompts. Variables mode skips
+native appending. An authored prompt using legacy history can set `"appendNativeToolExchange": true`
+to send the trailing tool exchange as native messages on a compatible chat backend.
+
+On compatible chat backends, a forced or required `tool_choice` requests a constrained tool response.
+A node can also request a JSON Schema from `Configs/StructuredOutputs/` using `structuredOutputFile`
+in a separate round. See 2_Features_Reference for validation and output limits.
 
 ---
 
@@ -121,7 +124,7 @@ The simplest useful workflow. Sends the conversation directly to an LLM with no 
       "type": "Standard",
       "endpointName": "My-LLM-Endpoint",
       "preset": "Default-Preset",
-      "systemPrompt": "You are a helpful assistant.",
+      "systemPrompt": "Answer the latest question in plain language.",
       "prompt": "",
       "lastMessagesToSendInsteadOfPrompt": 20,
       "maxResponseSizeInTokens": 4000,
@@ -134,13 +137,13 @@ The simplest useful workflow. Sends the conversation directly to an LLM with no 
 When `prompt` is empty, the node sends the raw conversation history to the LLM (last 20 turns here). The single node
 is automatically the responder.
 
-### Example 2: Memory-Augmented Conversation
+### Example 2: Project Questions with Memory
 
 Searches vector memory for relevant context, retrieves the chat summary, then responds with both injected.
 
 ```json
 {
-  "persona": "You are a knowledgeable assistant with long-term memory. Use the provided context to inform your response.",
+  "report_instructions": "Use the project notes and conversation summary to explain the current status.",
   "nodes": [
     {
       "title": "Generate Search Keywords",
@@ -166,7 +169,7 @@ Searches vector memory for relevant context, retrieves the chat summary, then re
       "type": "Standard",
       "endpointName": "Main-Endpoint",
       "preset": "Default-Preset",
-      "systemPrompt": "{persona}\n\nConversation summary:\n{agent3Output}\n\nRelevant memories:\n{agent2Output}",
+      "systemPrompt": "{report_instructions}\n\nConversation summary:\n{agent3Output}\n\nRelevant memories:\n{agent2Output}",
       "prompt": "",
       "lastMessagesToSendInsteadOfPrompt": 10,
       "maxResponseSizeInTokens": 4000,
@@ -237,7 +240,7 @@ The child workflow (e.g., `CodingWorkflow.json`) receives `{agent1Output}` as `{
       "workflowName": "helper_respond",
       "scoped_variables": [
         "{agent1Output}",
-        "You are a helpful assistant."
+        "Answer the latest question in plain language."
       ]
     }
   ]
@@ -264,6 +267,6 @@ The child workflow (e.g., `CodingWorkflow.json`) receives `{agent1Output}` as `{
 
 The child cannot see the parent's `{agent1Output}`. It receives data only through `scoped_variables`:
 - `{agent1Input}` = the analysis from the parent's first node
-- `{agent2Input}` = the string "You are a helpful assistant."
+- `{agent2Input}` = the string "Answer the latest question in plain language."
 
 The child's final node is the last node in the overall execution, so it automatically responds to the user.

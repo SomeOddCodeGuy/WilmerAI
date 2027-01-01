@@ -119,10 +119,10 @@ root) is used in place if found; no automatic migration is performed.
 | `offlineWikiApiPort` | int | none | Wikipedia API port (e.g., `5728`). |
 | `useFileLogging` | bool | false | Write logs to file (single-user fallback; use `--file-logging` in multi-user). |
 | `allowSharedWorkflows` | bool | false | Select shared-only mode and list shared workflow folders in models API endpoints. |
-| `encryptUsingApiKey` | bool | false | Encrypt discussion files using the `Authorization: Bearer` key. |
-| `redactLogOutput` | bool | false | Redact user content from all log output. |
+| `encryptUsingApiKey` | bool | false | **Experimental** encryption for supported discussion JSON and built-in state documents. Back up first and retain the original Bearer key and workflow selection. SQLite and custom text remain plaintext. |
+| `redactLogOutput` | bool | false | Enable built-in request log redaction independently of encryption. |
 | `interceptOpenWebUIToolRequests` | bool | false | Intercept OpenWebUI tool-selection requests with empty response. |
-| `livenessToolCall` | object | none | `{ "toolName": "...", "arguments": {...} }`; `toolName` required, `arguments` optional. When set, Wilmer injects this harmless no-op tool call into a streamed response from a responder node with `"injectLivenessToolCall": true` in its node config when the response would otherwise end with no tool call (closing with `finish_reason: tool_calls` so agentic frontends call back instead of ending the run). Setting it also enables ingestion-side cleanup: buried liveness machinery turns are stripped, and runs of 3+ identical tool-call exchanges are collapsed to one with a note appended to the kept result. Users without this setting never have their conversations rewritten. The `arguments` should include the `[Wilmer]` marker. |
+| `livenessToolCall` | object | none | Matches older exchanges using `toolName` and optional `arguments`. Enables legacy history filtering and duplicate compression only. |
 | `contextCompactorSettingsFile` | string | none | Settings file for ContextCompactor node (in workflow folder). |
 | `connectTimeoutInSeconds` | int | 30 | TCP connection timeout for LLM endpoints. |
 | `clampPromptToContextWindow` | bool | false | User-level default for the context-window clamp (see Endpoint Config). A node or endpoint setting overrides it; absent here means each endpoint/node decides, defaulting off. The shipped user configs set this `true`. |
@@ -148,7 +148,7 @@ Defines a connection to a specific LLM backend. Referenced by `endpointName` in 
 | `promptTemplate` | string | Yes | Prompt template name (from `PromptTemplates/`). Used for completions-style formatting. |
 | `apiKey` | string | No | API key for authentication (sent as Bearer token). |
 | `addGenerationPrompt` | bool | No | Append assistant turn prefix to signal model to begin generating. |
-| `backupEndpointName` | string | No | Name of another endpoint in the same `Endpoints/` subdirectory to fail over to if a request to this endpoint raises **any** exception (connection error, request timeout, HTTP error, or any other backend failure). Failover fires at most once per distinct endpoint; cycles are detected and rejected. |
+| `backupEndpointName` | string | No | Backup endpoint for handler exceptions. Streaming failover is possible only before the first chunk. An output limit alone does not trigger failover. Cycles are rejected. |
 | `backupPresetName` | string | No | Preset name the backup loads on failover. Defaults to the originating request's preset name, resolved against the backup's own preset type. Set it when the backup's API type has no preset of that name. |
 | `allowRemoteBackup` | bool | false | Opt-in for a public-IP backup. Failover sends the prompt to the backup's host, so a public-IP backup is blocked by default; set `true` on the backup endpoint to permit off-machine failover. Loopback/private/LAN backups are always allowed; hostnames with any public DNS result require the same opt-in. Unresolved hostnames are allowed with a warning. |
 
@@ -158,7 +158,7 @@ Optional; both default to "no change". The clamp trims the **conversation only**
 
 | Field | Type | Default | Description |
 |---|---|---|---|
-| `clampPromptToContextWindow` | bool | `false` | Master switch for context-window awareness. When `true`, conversations built for this endpoint are bounded to `maxContextTokenSize` (response budget reserved) by dropping the oldest whole messages. Resolved node > endpoint > user > default off. |
+| `clampPromptToContextWindow` | bool | `false` | Estimate a conversation allowance from `maxContextTokenSize` after reserving the response budget. XML history shares the allowance between dialogue and tool records and retains the latest request even if oversized. Resolved node > endpoint > user > default off. |
 | `wilmerContextEstimationLevel` | string | `"conservative"` | Calibrates Wilmer's conservative token estimator for this model so window budgets reclaim headroom the estimate wastes on efficient tokenizers. One of `conservative` (1.0), `balanced` (1.25), `aggressive` (1.5), `xaggressive` (1.85). Active only while the clamp is on; unknown values fall back to `conservative` with a warning. |
 
 ### Prompt Injection
@@ -353,7 +353,7 @@ Configures the memory system per-discussion.
 | `endpointName` | string | Default LLM endpoint for memory generation. |
 | `preset` | string | Default generation preset. |
 | `maxResponseSizeInTokens` | int | Default max tokens for memory LLM calls. |
-| `lookbackStartTurn` | int | Exclude the most recent N turns from memory generation. |
+| `lookbackStartTurn` | int | Exclude the most recent N non-system messages. Defaults to 3. Zero includes the latest message. |
 | `wilmerContextEstimationLevel` | string | Optional. Calibrates the conservative token estimator for the memory chunking thresholds (`vectorMemoryChunkEstimatedTokenSize`, `chunkEstimatedTokenSize`) so chunks hold the intended real content on efficient tokenizers. One of `conservative` (1.0, default, no change), `balanced` (1.25), `aggressive` (1.5), `xaggressive` (1.85). Config-local: applies whenever set, independent of `clampPromptToContextWindow`. |
 
 ### Vector Memory Config
@@ -363,15 +363,15 @@ Configures the memory system per-discussion.
 | `vectorMemoryWorkflowName` | Optional workflow for generating structured vector memory JSON. |
 | `vectorMemoryEndpointName` | Endpoint for vector memory generation (fallback if no workflow). |
 | `vectorMemoryPreset` | Preset for vector memory generation. |
-| `vectorMemoryMaxResponseSizeInTokens` | Max tokens for vector memory. |
+| `vectorMemoryMaxResponseSizeInTokens` | Direct vector extraction output limit. Defaults to 1024. |
 | `vectorMemoryChunkEstimatedTokenSize` | Token threshold for triggering vector memory creation. |
 | `vectorMemoryMaxMessagesBetweenChunks` | Message count threshold for vector memory. |
 | `vectorMemoryIndexTopics` | Optional, default false. Write-time topic indexing: folds the memory metadata's `topics` list into the searchable index (the key_phrases column) as each memory is written, so keyword searches can match a memory by its conversation-level topic (e.g. the campaign, project, or event a fact belongs to) even when the memory text never restates it. Off indexes exactly what was indexed historically. |
 | `embeddingEndpointName` | Optional. Embeddings endpoint (ApiType `openAIEmbeddings`/`ollamaEmbeddings`). When set, new vector memories are embedded on write, enabling `searchMode: semantic`/`hybrid` on `VectorMemorySearch`. |
 | `embeddingBackfillBatchSize` | Optional, default 20. Older un-embedded memories embedded per processed chunk (a single memory pass may process several chunks; lazy backfill). 0 disables. Bulk alternative: `Scripts/backfill_embeddings.py`. |
-| `useStateDocument` | Optional, default false. Vector path only: merge newly stored facts into `state_document.md` via a sub-workflow. |
+| `useStateDocument` | **Experimental**, default false. Vector path only. Automatic replacement of `state_document.md` can erase hand edits. Keep independent backups before enabling it. |
 | `stateDocumentWorkflowName` | Required if `useStateDocument`. Merge workflow; receives new facts as `{agent1Input}`, current document as `{agent2Input}`; output replaces the document. |
-| `stateDocumentMinRetentionRatio` | Optional, default 0.5. Shrink guard: merge output smaller than this fraction of the current document is rejected. 0 disables. |
+| `stateDocumentMinRetentionRatio` | Optional, default 0.5. For documents over 500 characters, reject results shorter than this fraction of the current length. 0 disables. |
 
 ### File-Based Memory Config
 
@@ -383,13 +383,14 @@ Configures the memory system per-discussion.
 | `chunkEstimatedTokenSize` | Token threshold for triggering file memory creation. |
 | `maxMessagesBetweenChunks` | Message count threshold for file memory. |
 
-Memory generates when **either threshold** is reached first (whichever happens sooner).
+An existing file uses either threshold. If the file is missing at the start of the check, only the
+token threshold applies. An empty existing file counts as present.
 
 ### Condensation Config (optional, same file)
 
 | Field | Description |
 |---|---|
-| `condenseMemories` | Bool. Enable automatic consolidation of older file-based memories. Default: false. |
+| `condenseMemories` | **Experimental.** Replaces older file-based memories with a summary. Back up the memory file and tracker first. Default: false. |
 | `memoriesBeforeCondensation` | Int. How many new memories trigger a condensation pass. |
 | `memoryCondensationBuffer` | Int. Most recent memories to keep granular (excluded from condensation). Default: 0. |
 | `condenseMemoriesEndpointName` | Optional endpoint override for condensation LLM. |
@@ -445,7 +446,7 @@ the memory settings; the ContextCompactor is independent of the memory system.
 | Topic awareness | Neutral high-level overview | Old section is topic-focused based on recent messages |
 | Detail level | Compressed twice, high-level | More granular, especially in Old section |
 | Dependencies | Part of memory system, needs memory nodes | Independent, reads messages directly |
-| Output | Single summary string | Two XML-tagged sections (Old + Oldest) |
+| Output | Single summary string | Up to two XML-tagged sections (Old + Oldest) |
 | Best for | Long-term broad context | Detailed mid-range context with topic relevance |
 
 You can use both in the same workflow. ChatSummary provides the broad strokes; ContextCompactor provides

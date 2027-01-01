@@ -5,6 +5,8 @@ import pytest
 
 from Middleware.common import instance_global_variables
 from Middleware.common.constants import VALID_NODE_TYPES
+from Middleware.models.conversation_message import ToolResultMessage
+from Middleware.services.prompt_history_service import history_variables
 from Middleware.workflows.managers.workflow_manager import WorkflowManager
 
 
@@ -123,6 +125,27 @@ class TestWorkflowManagerInitialization:
 
 class TestRunWorkflow:
     """Tests the core run_workflow instance method."""
+
+    @pytest.mark.parametrize("name", [None, "", " \t", False])
+    def test_missing_workflow_name_prevents_lookup(self, mock_dependencies, name):
+        manager = WorkflowManager(workflow_config_name=name)
+        messages = [{"role": "user", "content": [{"type": "text", "text": "hello"}]}]
+
+        with pytest.raises(ValueError, match="nonblank workflow name"):
+            manager.run_workflow(messages, request_id="req-123")
+
+        mock_dependencies["default_get_workflow_path"].assert_not_called()
+        mock_dependencies["open"].assert_not_called()
+        mock_dependencies["WorkflowProcessor"].assert_not_called()
+        assert messages[0]["content"] == [{"type": "text", "text": "hello"}]
+
+    @pytest.mark.parametrize("name", ["None", " Child "])
+    def test_explicit_workflow_name_reaches_loader_unchanged(self, mock_dependencies, name):
+        mock_dependencies["json_load"].return_value = {"nodes": [{"type": "Standard"}]}
+        WorkflowManager(name).run_workflow([], request_id="req-123", stream=True)
+
+        mock_dependencies["default_get_workflow_path"].assert_called_once_with(name)
+        assert mock_dependencies["WorkflowProcessor"].call_args.kwargs["workflow_config_name"] == name
 
     def test_run_workflow_non_streaming_dict_config(self, mock_dependencies):
         """
@@ -314,7 +337,7 @@ class TestStaticMethods:
 
 
 class TestEmptyContentFilter:
-    """Tests the message filter at the top of run_workflow (line 269)."""
+    """Check the messages that survive discussion ID removal in run_workflow."""
 
     def test_preserves_tool_calls_message_with_empty_content(self, mock_dependencies):
         """An assistant message with tool_calls but empty content survives the filter."""
@@ -350,6 +373,32 @@ class TestEmptyContentFilter:
         passed_messages = mock_dependencies["WorkflowProcessor"].call_args.kwargs["messages"]
         tool_msgs = [m for m in passed_messages if m.get("role") == "tool"]
         assert len(tool_msgs) == 1
+
+    @pytest.mark.parametrize("content", ["", None])
+    def test_idless_empty_tool_failure_reaches_history(self, mock_dependencies, content):
+        messages = [
+            {"role": "user", "content": "Check status."},
+            {"role": "assistant", "content": content, "tool_calls": [{"function": {"name": "status"}}]},
+            ToolResultMessage({"role": "tool", "content": content}, tool_name="status", is_error=True),
+        ]
+        mock_dependencies["json_load"].return_value = {"nodes": []}
+        WorkflowManager("test_workflow").run_workflow(messages, request_id="req-1")
+        passed = mock_dependencies["WorkflowProcessor"].call_args.kwargs["messages"]
+        assert [m["content"] for m in passed] == ["Check status.", "", ""]
+        history = history_variables(passed, {"serializeConversation": True},
+                                    include_sysmes=True, multiplier=1, window_budget=None)
+        assert "status; result: tool_1" in history["chat_user_prompt_conversation"]
+        assert '<output is_error="true"></output>' in history["tool_call_results"]
+
+    def test_raw_content_parts_do_not_turn_images_into_conversation_text(self, mock_dependencies):
+        messages = [{"role": "user", "content": [
+            {"type": "text", "text": "What is this?"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,example"}},
+        ]}]
+        mock_dependencies["json_load"].return_value = {"nodes": []}
+        WorkflowManager("test_workflow").run_workflow(messages, request_id="req-1")
+        passed = mock_dependencies["WorkflowProcessor"].call_args.kwargs["messages"]
+        assert passed[0]["content"] == "What is this?"
 
     def test_still_drops_plain_empty_messages(self, mock_dependencies):
         """Messages with empty content and no tool data are still dropped."""

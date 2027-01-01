@@ -35,24 +35,9 @@ Let's trace a request made to the OpenAI-compatible `/v1/chat/completions` endpo
     * It sets the request-scoped API type via `instance_global_variables.set_api_type("openaichatcompletion")` to inform
       downstream components which response schema to use.
     * It transforms the incoming JSON payload into the standardized internal `messages` list.
-    * It calls `handle_user_prompt(request_id, messages, stream=True)` from `workflow_gateway.py`.
-    * It immediately returns a Flask `Response` object, wrapping the generator returned by the gateway. This begins
-      sending the response headers to the client while the backend processes the request.
-
-   <!-- end list -->
-
-   ```python
-   # In Middleware/api/handlers/impl/openai_api_handler.py
-   request_id = str(uuid.uuid4())
-   g.current_request_id = request_id
-
-   if stream:
-       # The generator from the engine is returned directly to Flask
-       return Response(
-           handle_user_prompt(request_id, transformed_messages, stream=True),
-           mimetype='text/event-stream'
-       )
-   ```
+    * It calls `_handle_streaming_request()` with the normalized messages, request ID, API key,
+      tool definitions and tool choice. The shared streaming adapter manages the Flask response
+      and cleanup. Headers can wait for the first chunk.
 
 ### **Step 2: Workflow Initiation and Execution**
 
@@ -68,8 +53,8 @@ Let's trace a request made to the OpenAI-compatible `/v1/chat/completions` endpo
     * **Context Creation:** For **each node**, the processor assembles a new, comprehensive `$ExecutionContext$` object.
       This dataclass contains the complete runtime state: the node's config, the full conversation history, outputs from
       previous nodes, and service references.
-    * **Responder Identification:** The processor identifies the "responder" node (the one whose output is sent to the
-      user), which is typically marked with `"returnToUser": true`.
+    * **Responder selection.** The first node with `"is_responder": true` (legacy alias
+      `returnToUser`) supplies the reply. Otherwise, the final node responds.
     * **Handler Dispatch:** For the responder node, the processor passes the `$ExecutionContext$` to the appropriate
       node handler (e.g., `$StandardNodeHandler$`). The handler makes the final call to the LLM.
 
@@ -105,8 +90,8 @@ The raw dictionary generator travels back up to the `$WorkflowProcessor$`, which
 2. **Optimized Stream Cleaning:** The `$StreamingResponseHandler.process_stream()` method in `response_handler.py`
    performs all user-facing stream cleaning using an **optimistic prefix matching** algorithm to minimize latency.
 
-    * **Continuous Cleaning:** Every chunk from the raw generator is first passed to `$StreamingThinkRemover$`. This
-      stateful helper identifies and removes content within `<think>...</think>` tags in real-time.
+    * **Continuous Cleaning:** The handler sends ordinary text chunks through `StreamingThinkRemover`
+      to filter configured reasoning tags. Chunks with tool calls bypass text cleaning.
     * **Optimistic Prefix Removal:** The handler buffers the initial clean chunks. It continuously checks if the
       buffered text could *potentially* match any known prefixes (e.g., `"Assistant: "`). If the incoming text makes it
       impossible to match a prefix, the entire buffer is released immediately. This avoids unnecessary waiting and
@@ -118,35 +103,18 @@ The raw dictionary generator travels back up to the `$WorkflowProcessor$`, which
    the `$ResponseBuilderService$` (e.g., `build_openai_chat_completion_chunk()`) to construct the schema-compliant JSON
    chunk. For certain APIs like Ollama, the `request_id` is included in the chunk.
 
-4. **SSE Formatting:** The resulting JSON string is passed to `api_helpers.sse_format()`, which prepends ` data:  ` to
-   conform to the Server-Sent Event specification.
+4. **Stream formatting:** `api_helpers.sse_format()` formats OpenAI events with a `data:` prefix
+   and a blank line. Ollama uses one JSON object per line.
 
-5. **Final Yield:** The handler `yield`s the final, clean, SSE-formatted string. This travels all the way back to the
-   Flask `Response` object and is sent to the client.
+5. **Delivery:** The handler yields each formatted event to the Flask response.
 
-6. **Mid-Task Liveness Guard (optional):** Agentic frontends end their autonomous loop the moment a response arrives
-   with no tool call in it. If a workflow-driven task still has pending work, that strands the task until a human
-   types something. To prevent this, `process_stream()` tracks whether any tool-call delta passed through the stream.
-   At finalization, if none did **and** the responding node's config sets `"injectLivenessToolCall": true` **and**
-   the user config defines `livenessToolCall`, the handler injects that configured no-op tool call
-   (via `_build_liveness_tool_calls()`) and closes the stream with `finish_reason: "tool_calls"` instead of `"stop"`,
-   so the frontend executes the no-op and calls back. The node property is the trigger because whether a turn is
-   mid-task is a property of the node's role in its workflow: a report or status responder whose whole output is
-   plain text while the task continues opts in; ordinary doer responders do not, so the final answer of a task
-   still ends the frontend's loop normally. Injection is limited to the
-   `openaichatcompletion` and `ollamaapichat` output formats, the two that carry tool calls.
+6. **Tool calls and completion.** OpenAI clients can receive native call fragments before the
+   terminal status. Check that the call finished before executing it. Ollama chat clients receive
+   assembled calls only on a successful finish. Constrained tool rounds buffer the response and
+   withhold calls on a reported output limit. A text-only or empty response ends without a
+   synthetic tool request. The frontend decides whether to continue.
 
-   Injected turns are **one-shot**: on the request immediately following an injection, the exchange sits at the
-   tail of the conversation and is kept visible; that single appearance is the model's corrective feedback that
-   its previous reply lacked a tool call. On every later request the exchange sits buried in history, and
-   `strip_machinery_turns()` in `workflow_gateway.py` removes it (and any model-emitted imitations of it, keyed on
-   the `[Wilmer]` marker in the call's arguments) at ingestion, before routing. The ingestion-side passes
-   (`strip_machinery_turns()` and `collapse_duplicate_tool_calls()`) run **only for users whose config defines
-   `livenessToolCall`**; conversations of users without that setting are never rewritten. Both halves matter: with
-   no visibility at all the model gets no signal anything happened and repeats the tool-less reply; with persistent
-   visibility a small model adopts the injection as a template and starts emitting it as its own action. For this
-   reason the configured `livenessToolCall` arguments should always contain the `[Wilmer]` marker. See `Api.md`
-   (`workflow_gateway.py` section) for the strip's exact matching rules.
+   For incoming history, see the `workflow_gateway.py` section of [Api.md](Api.md).
 
 -----
 

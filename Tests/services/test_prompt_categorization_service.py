@@ -373,8 +373,7 @@ class TestCategorizationAndRouting:
     def test_unmatched_output_runs_default_workflow_end_to_end(self, MockWorkflowManager, service, mocker):
         """End-to-end router-failure fallback: when the categorization LLM's output
         matches no configured category, the request must run '_DefaultWorkflow' via
-        run_custom_workflow, and no category workflow may be instantiated. This is
-        the fallback Socg mirrors every user's main workflow into."""
+        run_custom_workflow, and no category workflow may be instantiated."""
         mock_categorization_wm = MagicMock()
         mock_categorization_wm.run_workflow.return_value = "gibberish that matches nothing"
         mocker.patch.object(service, '_configure_workflow_manager',

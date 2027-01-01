@@ -115,7 +115,7 @@ formats.
 This is the default format. It provides a full, unambiguous date and time, wrapped in parentheses.
 
 * **Format:** `(DayOfWeek, YYYY-MM-DD HH:MM:SS)`
-* **Example Message `content`:** `(Saturday, 2025-09-20 16:30:05) Hello, how can I assist you today?`
+* **Example Message `content`:** `(Thursday, 2026-01-01 16:30:05) Hello, how can I assist you today?`
 
 #### **Relative Timestamps** (`useRelativeTimestamps: true`)
 
@@ -155,13 +155,13 @@ Partial workflow example: supply any omitted `endpointName` and `preset` fields 
 
 ```json
 {
-  "persona": "You are a helpful AI assistant.",
+  "report_instructions": "Use the timestamps to distinguish recent updates from earlier decisions.",
   "nodes": [
     {
       "title": "Context-Aware Responder",
       "type": "Standard",
       "endpointName": "Analytical-Endpoint",
-      "systemPrompt": "{persona}\n\n{time_context_summary}",
+      "systemPrompt": "{report_instructions}\n\n{time_context_summary}",
       "prompt": "Considering our conversation history, please answer the user's latest question: {chat_user_prompt_last_one}",
       "returnToUser": true,
       "addDiscussionIdTimestampsForLLM": true,

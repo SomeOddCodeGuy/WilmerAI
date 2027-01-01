@@ -15,6 +15,7 @@ from Middleware.api.handlers.base import base_streaming
 from Middleware.api.handlers.base.base_api_handler import BaseApiHandler
 from Middleware.api.workflow_gateway import handle_user_prompt, _sanitize_log_data, check_openwebui_tool_request
 from Middleware.common import instance_global_variables
+from Middleware.models.conversation_message import ToolResultMessage
 from Middleware.services.response_builder_service import ResponseBuilderService
 from Middleware.utilities.config_utils import get_is_chat_complete_add_user_assistant, \
     get_is_chat_complete_add_missing_assistant, get_encrypt_using_api_key, get_redact_log_output
@@ -281,6 +282,8 @@ class ApiChatAPI(MethodView):
                     msg["tool_call_id"] = message["tool_call_id"]
                 if "name" in message:
                     msg["name"] = message["name"]
+                if role == "tool" and ("is_error" in message or "tool_name" in message):
+                    msg = ToolResultMessage(msg, is_error=message.get("is_error"), tool_name=message.get("tool_name"))
                 transformed_messages.append(msg)
 
             if add_missing_assistant:
